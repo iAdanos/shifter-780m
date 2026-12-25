@@ -108,6 +108,10 @@ public:
 
   // Command recording into the single command buffer.
   void begin();
+  // Reusable compute lists are owned by this GPU's command pool. Only
+  // re-record after submit_wait(), while all referenced resources are live.
+  void begin_reusable(VkCommandBuffer &cmd);
+  void replay_wait(VkCommandBuffer cmd);
   void begin_aux();  // start auxiliary cmdbuf (submitted without CPU wait via submit_aux)
   void submit_aux(); // end & submit auxiliary cmdbuf without waiting; pair with begin_cont()
   void begin_cont(); // resume recording in main cmdbuf after submit_aux() (keeps timestamps)

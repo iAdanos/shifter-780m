@@ -1,0 +1,11 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform Params { uint64_t gate, up; uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y*gl_NumWorkGroups.x*128;
+    if (i >= p.n) return;
+    float g = F32(p.gate).v[i];
+    float s = 1.0 / (1.0 + exp(-clamp(g,-80.0,80.0)));
+    F32(p.gate).v[i] = (g*s)*F32(p.up).v[i];
+}

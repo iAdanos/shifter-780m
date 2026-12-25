@@ -116,3 +116,26 @@ $(BUILD)/bench_moe: hip/bench_moe.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(
 	$(CXX) $(CXXFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 hip: $(BUILD)/bench_gemm $(BUILD)/test_fit $(BUILD)/make_shi4 $(BUILD)/test_a4 $(BUILD)/bench_moe
+
+# Optional text-only GGUF runner. Keep its extra dependency outside the default build.
+.PHONY: flash-next
+flash-next:
+	tools/build_flash_next.sh "$(BUILD)/flash-next" "$(GGML_INCLUDE)" "$(GGML_LIB)"
+
+# Synthetic checks for the optional shaders. Keep these out of the default targets.
+FLASH_CHECKS := flash_gdn_lds flash_interleave flash_iq3_table flash_moe_exact flash_moe_pack \
+                flash_q6_full flash_hc_batch flash_head_check flash_router
+$(addprefix $(BUILD)/,$(FLASH_CHECKS)): $(BUILD)/%: tests/%.cpp $(BUILD)/vk.o $(wildcard $(SRC)/flash_*.hpp)
+	$(CXX) $(CXXFLAGS) -I$(SRC) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+.PHONY: test-flash-next
+test-flash-next: flash-next $(addprefix $(BUILD)/,$(FLASH_CHECKS))
+	$(BUILD)/flash_gdn_lds $(BUILD)/flash-next
+	$(BUILD)/flash_interleave $(BUILD)/flash-next
+	$(BUILD)/flash_iq3_table $(BUILD)/flash-next
+	$(BUILD)/flash_moe_exact $(BUILD)/flash-next
+	$(BUILD)/flash_moe_pack $(BUILD)/flash-next
+	$(BUILD)/flash_q6_full $(BUILD)/flash-next
+	$(BUILD)/flash_head_check $(BUILD)/flash-next
+	$(BUILD)/flash_hc_batch $(addprefix $(BUILD)/flash-next/,hc_up.spv q8.spv repack.spv decode.spv verify4.spv gemv.spv)
+	cd "$(BUILD)/flash-next" && ../flash_router

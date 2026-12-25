@@ -1,0 +1,80 @@
+#version 460
+#include "common.glsl"
+// One workgroup histograms the routing decisions for the entire prompt tile.
+// Use 8/4/2/1 or 3/4/2/1 equal-expert batches. Preserve original output indices.
+layout(local_size_x=256) in;
+layout(constant_id=0) const uint skipEmpty=0;
+layout(push_constant,scalar) uniform Params {
+    uint64_t ids, count, desc, gate, up, down, gateSize, upSize, downSize, x, act, outputData;
+} p;
+struct Job {uint64_t w,x,y;};
+layout(buffer_reference,scalar,buffer_reference_align=8) buffer Jobs {Job job[];};
+shared uint hist[512], sizes[512], start[512], dest[512], counters[4];
+void main() {
+    uint t=gl_LocalInvocationIndex;
+    uint count=uint(p.count);
+    uint jobs=count&65535u;
+    // A verifier with 3..7 rows can reuse the octet command for a
+    // triple, so three assignments share one weight read. Cap the
+    // three-token case even for malformed repeated expert IDs.
+    bool triples=skipEmpty==2u && jobs>=30u && jobs<80u;
+    bool triplesOnly=triples && jobs==30u;
+    bool pairsOnly=skipEmpty!=0u && jobs<40u && !triples;
+    bool noOctets=skipEmpty!=0u && jobs<80u;
+    if(t<4) counters[t]=0;
+    for(uint i=t;i<512;i+=256) hist[i]=0;
+    barrier();
+    for(uint i=t;i<jobs;i+=256)
+        atomicAdd(hist[U32(p.ids).v[i]],1);
+    barrier();
+    for(uint i=t;i<512;i+=256) {
+        uint n=hist[i]; sizes[i]=n;
+        // A group with no jobs never reads its offset. Avoid serializing
+        // zero increments from up to 512 experts on four shared counters.
+        if(skipEmpty!=0u && n==0u) continue;
+        uint tail=triplesOnly ? n%3u : n%4u;
+        uint wide=triplesOnly ? n/3u : (triples ? uint(tail==3u) : (noOctets ? 0u : n/8u));
+        uint n4=(pairsOnly || triplesOnly) ? 0u : (noOctets ? n/4u : (n/4u)&1u);
+        uint n2=triples ? uint(tail==2u) : (pairsOnly ? n/2u : (n/2u)&1u);
+        uint n1=triples ? uint(tail==1u) : n%2u;
+        uint g=(skipEmpty==0u || wide!=0u) ? atomicAdd(counters[0],wide) : 0u;
+        uint h=(skipEmpty==0u || n4!=0u) ? atomicAdd(counters[1],n4) : 0u;
+        uint q=(skipEmpty==0u || n2!=0u) ? atomicAdd(counters[2],n2) : 0u;
+        uint s=(skipEmpty==0u || n1!=0u) ? atomicAdd(counters[3],n1) : 0u;
+        start[i]=g|(h<<16); dest[i]=s|(q<<16);
+    }
+    barrier();
+    if(t<12) {
+        uint proj=t/4, group=t%4;
+        uint n=counters[group];
+        // Some formats only have scalar job kernels.
+        uint span=triples && group==0u ? 3u : 8u>>group;
+        uint width=(count&(65536u<<proj))!=0 ? span : 1u;
+        U32(p.desc).v[3*t]=proj==2?640:160;
+        U32(p.desc).v[3*t+1]=n*span/width;
+        U32(p.desc).v[3*t+2]=1;
+    }
+    for(uint i=t;i<jobs;i+=256) {
+        uint id=U32(p.ids).v[i];
+        uint j=atomicAdd(hist[id],0xffffffffu)-1;
+        uint n=start[id];
+        // The first slots of each expert are leftovers, followed by full groups.
+        uint size=sizes[id];
+        uint k;
+        if(triplesOnly) {
+            uint tail=size%3u;
+            if(j>=tail) k=3u*(n&65535u)+j-tail;
+            else if(tail==2u) k=2u*jobs+2u*(dest[id]>>16)+j;
+            else k=3u*jobs+(dest[id]&65535u);
+        } else if(triples && size%4u==3u && j<3u) k=3u*(n&65535u)+j;
+        else if(j<size%2) k=3*jobs+(dest[id]&65535u);
+        else if(pairsOnly || j<size%4) k=2*jobs+2*(dest[id]>>16)+j-size%2;
+        else if(noOctets || j<size%8) k=jobs+4*(n>>16)+j-size%4;
+        else k=8*(n&65535u)+j-size%8;
+        uint64_t inputAddr=p.x+(i/10)*10240u, act=p.act+i*2560u;
+        Jobs buf=Jobs(p.desc+144u);
+        buf.job[k]=Job(p.gate+id*p.gateSize,inputAddr,act);
+        buf.job[4*jobs+k]=Job(p.up+id*p.upSize,inputAddr,act+jobs*2560u);
+        buf.job[8*jobs+k]=Job(p.down+id*p.downSize,act,p.outputData+i*10240u);
+    }
+}

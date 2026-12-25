@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Op 8. One wave owns all 512 logits for one token. Decode emits three
+// descriptors per choice. Batched routes leave grouping to op 21.
+layout(local_size_x=32) in;
+layout(constant_id=0) const uint batched=0;
+layout(push_constant,scalar) uniform Params {
+    uint64_t logits, weights, jobs, gate, up, down;
+    uint64_t gateStride, upStride, downStride, inputData, activation, outputData;
+} p;
+struct Job { uint64_t w,x,y; };
+layout(buffer_reference,scalar,buffer_reference_align=8) buffer Jobs { Job job[]; };
+
+void main() {
+    uint lane=gl_SubgroupInvocationID;
+    uint token=batched!=0u ? gl_WorkGroupID.y : 0u;
+    float scores[16];
+    [[unroll]] for (uint j=0; j<16; ++j)
+        scores[j]=F32(p.logits).v[token*512u+32u*j+lane];
+
+    // The old router clamps the empty-candidate sentinel to 511.
+    float fallback=subgroupBroadcast(scores[15],31u);
+    uint selected=0;
+    float first=0, numerator=0;
+    precise float total=0;
+    for (uint rank=0; rank<10; ++rank) {
+        // Search two independent halves. Strict comparisons select the
+        // earliest index on a local tie, then subgroupMin breaks wave ties.
+        vec2 best=vec2(-1.0/0.0);
+        uvec2 ids=uvec2(512);
+        [[unroll]] for (uint j=0; j<8; ++j) {
+            vec2 v=vec2(scores[j],scores[j+8u]);
+            bvec2 take=greaterThan(v,best);
+            best=mix(best,v,take);
+            ids=mix(ids,uvec2(lane+32u*j)+uvec2(0,256),take);
+        }
+        bool high=best.y>best.x;
+        float localMax=high?best.y:best.x;
+        uint id=high?ids.y:ids.x;
+        float peak=subgroupMax(localMax);
+        uint winner=subgroupMin(localMax==peak?id:512u);
+        if (winner==512u) {
+            winner=511u;
+            peak=fallback;
+        }
+        // Match the reference's sequential accumulation in rank order.
+        if (rank==0u) first=peak;
+        float weight=exp(peak-first);
+        total+=weight;
+        if (lane==rank) {
+            selected=winner;
+            numerator=weight;
+        }
+        [[unroll]] for (uint j=0; j<16; ++j)
+            if (32u*j+lane==winner) scores[j]=-1.0/0.0;
+    }
+
+    if (lane>=10u) return;
+    F32(p.weights).v[token*10u+lane]=numerator/total;
+    if(batched!=0u) {
+        U32(p.jobs).v[token*10u+lane]=selected;
+        return;
+    }
+    uint64_t expert=selected;
+    uint64_t act=p.activation+lane*2560u;
+    Jobs(p.jobs).job[lane]     = Job(p.gate+expert*p.gateStride,p.inputData,act);
+    Jobs(p.jobs).job[lane+10u] = Job(p.up+expert*p.upStride,p.inputData,act+25600u);
+    Jobs(p.jobs).job[lane+20u] = Job(p.down+expert*p.downStride,act,p.outputData+lane*10240u);
+}

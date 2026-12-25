@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// GGML Q8_0 rows: one little-endian FP16 scale followed by 32 signed bytes.
+layout(constant_id = 0) const uint format = 8;
+layout(constant_id = 1) const uint width = 1;
+layout(constant_id = 2) const uint rows = 2;
+layout(local_size_x = 64) in;
+#include "flash_next_jobs.glsl"
+#include "flash_weight.glsl"
+
+// Coalesce adjacent projection rows per wave to share activation loads.
+// The first dimension of the output head may end in a partial row tile.
+void main() {
+    uint start=(gl_WorkGroupID.x*2+gl_SubgroupID)*rows;
+    if(start>=p.rows) return;
+    uint stride=format==8u ? p.columns/32u*34u : p.columns/256u*210u;
+    vec4 acc[rows][width];
+    [[unroll]] for(uint i=0;i<rows;i++)
+        [[unroll]] for(uint t=0;t<width;t++) acc[i][t]=vec4(0);
+    uint lane=gl_SubgroupInvocationID;
+    uint64_t base=WEIGHTS+uint64_t(start)*stride;
+    for(uint col=lane;col<p.columns/4;col+=32){
+        vec4 weights[rows];
+        [[unroll]] for(uint i=0;i<rows;i++) weights[i]=verifyWeight(base+min(i,p.rows-start-1)*stride,col);
+        [[unroll]] for(uint t=0;t<width;t++){
+            vec4 value=X4_AT(t).v[col];
+            [[unroll]] for(uint i=0;i<rows;i++)
+                acc[i][t]=fma(weights[i],value,acc[i][t]);
+        }
+    }
+    [[unroll]] for(uint i=0;i<rows;i++){
+        [[unroll]] for(uint t=0;t<width;t++){
+            vec4 a=acc[i][t];
+            float total=subgroupAdd((a.x+a.y)+(a.z+a.w));
+            if(subgroupElect() && start+i<p.rows) Y_AT(t).v[start+i]=total;
+        }
+    }
+}

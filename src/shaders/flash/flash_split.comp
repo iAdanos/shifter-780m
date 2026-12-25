@@ -1,0 +1,160 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Flash Next decode attention. Replace ops 15 and 16 together, retaining
+// their push constants and the intervening storage barrier.
+//   op=0: (32 or 16,batch)  8 splits x 4 groups of six or 2 groups of twelve
+// Wider verifier tiles supply enough work to use one group per KV head.
+//   op=1: (24,batch)  merge the splits and apply the original sigmoid gate
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint op=0;
+layout(push_constant,scalar) uniform Params {
+    uint64_t position,b,c,d,e,f,g,h,i,j,k,l;
+} p;
+
+const uint splits=8u;
+layout(constant_id=1) const uint heads=6u;
+// Interleave neighboring queries within each KV head and rank slice.
+// Only workgroup order changes. Each query retains its own sorted mask.
+layout(constant_id=2) const uint interleave=0u;
+const uint slots=24u*splits;
+// Scores span slots 12..15 in both planners. Each token uses 49,536 of
+// the 65,536 available floats: (max, denominator) pairs, then FP32 sums.
+const uint stride=65536u;
+const uint values=2u*slots;
+const float negInf=-1.0/0.0;
+
+// 512 selected four-token blocks plus at most one incomplete block.
+// Distributing complete blocks by rank gives at most 65 blocks per split.
+shared uint cells[65];
+shared vec4 scores[heads][65];
+shared float factors[8], denominator;
+
+uint firstCell(uint token,uint block,uint length) {
+    if(length<=2048u) return block*4u;
+    if(block==512u) return length-length%4u;
+    return U32(p.e).v[token*512u+block]*4u;
+}
+
+void partial(uint token,uint length,uint len,uint blocks,uint used) {
+    const uint groups=24u/heads;
+    uint grid=interleave!=0u?gl_WorkGroupID.y:gl_WorkGroupID.x;
+    uint split=grid/groups, group=grid%groups;
+    if(split>=used) return;
+    uint start=blocks*split/used;
+    uint count=blocks*(split+1u)/used-start;
+    uint head0=group*heads, kv=head0/12u;
+    uint t=gl_LocalInvocationIndex, sg=gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    uint base=token*stride, slot0=head0*splits+split;
+
+    // Keep the queries in registers. A wave loads a four-position block
+    // once, using flash_attention's dimension mapping and QK reduction.
+    vec4 q0[heads], q1[heads];
+    [[unroll]] for(uint h=0;h<heads;h++) {
+        uint j=(token*24u+head0+h)*64u+lane;
+        q0[h]=F4(p.c).v[j];
+        q1[h]=F4(p.c).v[j+32u];
+    }
+    for(uint i=sg;i<count;i+=4u) {
+        uint block=start+i;
+        uint cell=firstCell(token,block,length);
+        if(subgroupElect()) cells[i]=cell;
+        vec4 k0[4], k1[4];
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint off=min(cell+j,length-1u)*256u+kv*64u+lane;
+            uvec2 a=V2(p.b).v[off], b=V2(p.b).v[off+32u];
+            k0[j]=vec4(unpackHalf2x16(a.x),unpackHalf2x16(a.y));
+            k1[j]=vec4(unpackHalf2x16(b.x),unpackHalf2x16(b.y));
+        }
+        bvec4 valid=lessThan(block*4u+uvec4(0,1,2,3),uvec4(len));
+        [[unroll]] for(uint h=0;h<heads;h++) {
+            vec4 s;
+            [[unroll]] for(uint j=0;j<4;j++)
+                s[j]=dot(q0[h],k0[j])+dot(q1[h],k1[j]);
+            s=subgroupAdd(s)*(1.0/16.0);
+            if(subgroupElect()) scores[h][i]=mix(vec4(negInf),s,valid);
+        }
+    }
+    barrier();
+
+    // Each wave transforms one score row in place. Every live split
+    // contains at least one valid position, so its maximum is finite.
+    for(uint h=sg;h<heads;h+=4u) {
+        vec4 mx=vec4(negInf);
+        for(uint i=lane;i<count;i+=32u) mx=max(mx,scores[h][i]);
+        float m=subgroupMax(max(max(mx.x,mx.y),max(mx.z,mx.w)));
+        float d=0.0;
+        for(uint i=lane;i<count;i+=32u) {
+            vec4 w=exp(scores[h][i]-m);
+            scores[h][i]=w;
+            d+=(w.x+w.y)+(w.z+w.w);
+        }
+        d=subgroupAdd(d);
+        if(subgroupElect()) {
+            uint meta=base+2u*(slot0+h*splits);
+            F32(p.d).v[meta]=m;
+            F32(p.d).v[meta+1u]=d;
+        }
+    }
+    barrier();
+
+    // Each lane reads a packed half pair. Broadcast the four
+    // probabilities from LDS, sharing each V value between all query heads in this group.
+    vec2 sums[heads];
+    [[unroll]] for(uint h=0;h<heads;h++) sums[h]=vec2(0);
+    for(uint i=0;i<count;i++) {
+        uint cell=cells[i];
+        vec2 v[4];
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint off=min(cell+j,length-1u)*512u+256u+kv*128u+t;
+            v[j]=unpackHalf2x16(U32(p.b).v[off]);
+        }
+        [[unroll]] for(uint h=0;h<heads;h++) {
+            vec4 w=scores[h][i];
+            [[unroll]] for(uint j=0;j<4;j++) sums[h]=fma(v[j],vec2(w[j]),sums[h]);
+        }
+    }
+    [[unroll]] for(uint h=0;h<heads;h++) {
+        uint offset=base+values+(slot0+h*splits)*256u+t*2u;
+        F32(p.d).v[offset]=sums[h].x;
+        F32(p.d).v[offset+1]=sums[h].y;
+    }
+}
+
+void mergeHeads(uint token,uint used) {
+    uint t=gl_LocalInvocationIndex, lane=gl_SubgroupInvocationID;
+    uint head=gl_WorkGroupID.x, row=token*24u+head;
+    uint base=token*stride, slot0=head*splits;
+    if(gl_SubgroupID==0u) {
+        float m=negInf,d=0.0;
+        if(lane<used) {
+            uint meta=base+2u*(slot0+lane);
+            m=F32(p.b).v[meta];
+            d=F32(p.b).v[meta+1u];
+        }
+        float scale=exp(m-subgroupMax(m));
+        float total=subgroupAdd(d*scale);
+        if(lane<used) factors[lane]=scale;
+        if(lane==0u) denominator=total;
+    }
+    barrier();
+    vec2 sum=vec2(0.0);
+    for(uint i=0;i<used;i++) {
+        uint j=base+values+(slot0+i)*256u+t*2u;
+        sum=fma(vec2(F32(p.b).v[j],F32(p.b).v[j+1]),vec2(factors[i]),sum);
+    }
+    [[unroll]] for(uint i=0;i<2;i++) {
+        float gate=F32(p.d).v[row*512u+256u+t*2u+i];
+        F32(p.e).v[row*256u+t*2u+i]=sum[i]/denominator*sigmoid(gate);
+    }
+}
+
+void main() {
+    uint token=interleave!=0u?gl_WorkGroupID.x:gl_WorkGroupID.y;
+    uint length=uint(F32(p.position).v[token*65u])+1u;
+    uint len=min(length,2048u+length%4u);
+    uint blocks=(len+3u)/4u, used=min(blocks,splits);
+    if(op==0u) partial(token,length,len,blocks,used);
+    else mergeHeads(token,used);
+}

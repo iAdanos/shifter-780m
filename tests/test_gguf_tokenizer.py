@@ -56,10 +56,17 @@ class TestGgufTokenizerFallback(unittest.TestCase):
                          [",", "375", "8", ",", "367", "1"])
 
     def test_qwen_splits_digits_individually(self):
-        for pre in ("qwen2", "qwen4"):
+        for pre in ("qwen2", "qwen4", "qwen35"):
             tk = self._load(_fake_gguf(pre=pre))
             self.assertEqual(tk.encode(",3758", add_special_tokens=False).tokens,
                              [",", "3", "7", "5", "8"])
+
+    def test_flash_special_before_padding(self):
+        g = _fake_gguf(pre="qwen35", arch="qwen4exp")
+        index = len(g.meta["tokenizer.ggml.tokens"])
+        g.meta["tokenizer.ggml.tokens"].extend(["<|im_end|>", "padding"])
+        g.meta["tokenizer.ggml.token_type"].extend([3, 1])
+        self.assertEqual(self._load(g).encode("<|im_end|>").ids, [index])
 
     def test_unknown_pre_falls_back_cleanly(self):
         tk = self._load(_fake_gguf(pre="gpt2"))

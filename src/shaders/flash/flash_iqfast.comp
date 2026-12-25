@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// RDNA3 wave32. A workgroup always produces four output rows, so callers
+// keep the flash_next_expert dispatch and job layout. Each wave shares the
+// same two FP32 activation loads across multiple independently decoded rows.
+#ifdef FLASH_IQ_TWO
+// IQ2_S singles use two waves to lower register pressure per lane.
+const uint IQ_ROWS=2;
+layout(local_size_x = 64) in;
+#else
+const uint IQ_ROWS=4;
+layout(local_size_x = 32) in;
+#endif
+layout(constant_id = 0) const uint format = 16;
+layout(constant_id = 1) const uint width = 1;
+#define IQ_GRID
+#include "flash_next_jobs.glsl"
+
+layout(constant_id = 2) const uint IQ3_F16 = 0;
+#define FLASH_IQ3_TABLE
+#include "flash_iqfast.glsl"
+
+void main() {
+    uint first = gl_WorkGroupID.x*4u + gl_SubgroupID*IQ_ROWS;
+    if (first >= p.rows) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint blocks = p.columns >> 8;
+    uint stride = blocks * blockBytes;
+    uint64_t base[IQ_ROWS];
+    float accum[IQ_ROWS][width];
+    [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+        base[r] = WEIGHTS + uint64_t(min(first+r,p.rows-1u))*stride;
+        [[unroll]] for (uint t=0; t<width; t++) accum[r][t] = 0.0;
+    }
+#ifdef FLASH_SINGLE_JOB
+    // K=2560 is guaranteed by Runner::can_group. Stream each decoded
+    // row directly into its accumulator, sharing one activation vector.
+    [[unroll]] for (uint b=0; b<10u; b++) {
+        uint j = b*64u + lane*2u;
+        vec4 x0[width], x1[width];
+        [[unroll]] for (uint t=0; t<width; t++) {
+            x0[t] = X4_AT(t).v[j]; x1[t] = X4_AT(t).v[j+1];
+        }
+        [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+            vec4 lo,hi;
+            float scale;
+            decode8(base[r]+b*blockBytes,lane,lo,hi,scale);
+            [[unroll]] for (uint t=0; t<width; t++) {
+                float dot8 = dot(lo,x0[t]) + dot(hi,x1[t]);
+                accum[r][t] += dot8 * scale;
+            }
+        }
+    }
+#else
+#ifdef FLASH_IQ_HALF
+    // Split ten blocks into two groups to pipeline the weight loads.
+    for (uint offset=0u; offset<10u; offset+=5u) {
+    [[unroll]] for (uint z=0; z<5u; z++) {
+        uint b=offset+z;
+#else
+    for (uint b=0; b<blocks; b++) {
+#endif
+        vec4 lo[IQ_ROWS], hi[IQ_ROWS];
+        float scale[IQ_ROWS];
+        [[unroll]] for (uint r=0; r<IQ_ROWS; r++)
+            decode8(base[r]+b*blockBytes,lane,lo[r],hi[r],scale[r]);
+        uint j = b*64u + lane*2u;
+        [[unroll]] for (uint t=0; t<width; t++) {
+            vec4 x0 = X4_AT(t).v[j], x1 = X4_AT(t).v[j+1];
+            [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+                float dot8 = dot(lo[r],x0) + dot(hi[r],x1);
+                accum[r][t] += dot8 * scale[r];
+            }
+        }
+    }
+#ifdef FLASH_IQ_HALF
+    }
+#endif
+#endif
+    [[unroll]] for (uint t=0; t<width; t++) {
+        [[unroll]] for (uint r=0; r<IQ_ROWS; r++) {
+            float sum = subgroupAdd(accum[r][t]);
+            if (subgroupElect() && first+r<p.rows) Y_AT(t).v[first+r] = sum;
+        }
+    }
+}

@@ -1,0 +1,190 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#include "flash_group.glsl"
+
+// Flash Next, wave32. Each wave owns 16 rows. Only the optional 16-token
+// tail can use the 128-thread variant, with 64 rows per workgroup.
+layout(local_size_x=256,local_size_x_id=4) in;
+const uint tileRows=gl_WorkGroupSize.x/2u;
+layout(constant_id=0) const uint format=16;
+layout(constant_id=1) const uint width=32;
+layout(constant_id=2) const uint firstTile=0;
+// Gate/up may share one pack-x pass across all expert tiles. Each uint
+// pair holds the same four rounded activations as halves(F4(...)).
+layout(constant_id=3) const uint packedX=0;
+layout(push_constant,scalar) uniform Params {uint64_t jobs,grid; uint proj,rows;} p;
+#include "flash_iqfast.glsl"
+#include "flash_down.glsl"
+const bool down=format==20u || format==42u || format==6u;
+const uint K=down?640u:2560u;
+const uint pitch=9u;
+shared uint ids[width];
+shared uvec2 W[tileRows*9], X[2*width*9];
+// One vec4 per lane loads 32 tokens on eight waves or 16 on four.
+// For width=16 at eight waves only the first four stage X. All waves
+// still stage their own W strip and reach every barrier.
+const uint loads=(width+31u)/32u;
+
+// Two adjacent eight-code vectors share their scale and sign metadata.
+// Fetch the next pair while this wave multiplies the preceding strip.
+struct Fragment { uvec4 data; uint signs; float scale; };
+uint word32(uint64_t a) {
+    return uint(U16(a).v[0]) | (uint(U16(a).v[1])<<16u);
+}
+uint withParity(uint bits) {
+    uint v=bits&127u;
+    return v|((uint(bitCount(v))&1u)<<7u);
+}
+Fragment fetch16(uint64_t row,uint col,uint h) {
+    Fragment f;
+    f.signs=0u;
+    f.data=uvec4(0u);
+    if(down) {
+        uint64_t block=row+(format==42u?col/64u*18u:col/32u*(format==6u?22u:18u));
+        f.scale=float(F16(block).v[0]);
+        if(format==42u) {
+            f.data.x=word32(block+2u+(col%64u)/4u+h*4u);
+        } else {
+            // Both halves of a byte are used by this lane, 16 columns apart.
+            if(format==6u) f.signs=word32(block+2u)>>(h*8u);
+            uint64_t a=block+(format==6u?6u:2u)+h*8u;
+            f.data.xy=uvec2(word32(a),word32(a+4u));
+        }
+        return f;
+    }
+
+    uint64_t block=row+(col/256u)*blockBytes;
+    uint64_t data=block+2u;
+    uint group=(col/32u)%8u;
+    float d=float(F16(block).v[0]);
+    if(format==22u) {
+        uint offset=group*2u+h;
+        uint high=uint(U8(data).v[64u+group])>>(4u*h);
+        uint sc=uint(U8(data).v[72u+group])>>(4u*h);
+        uint pair=uint(U16(data).v[offset]);
+        f.signs=uint(U16(data).v[16u+offset]);
+        f.scale=d*(0.125+0.25*float(sc&15u));
+        f.data.xy=V2(p.grid).v[(pair&255u)|((high&3u)<<8u)];
+        f.data.zw=V2(p.grid).v[(pair>>8u)|(((high>>2u)&3u)<<8u)];
+    } else {
+        uint meta=word32(data+(format==16u?group*8u+4u:64u+group*4u));
+        uint bits=meta>>(14u*h);
+        f.signs=withParity(bits)|(withParity(bits>>7u)<<8u);
+        if(format==16u) {
+            uint pair=uint(U16(data).v[group*4u+h]);
+            f.scale=d*(0.125+0.25*float(meta>>28u));
+            f.data.xy=V2(p.grid).v[pair&255u];
+            f.data.zw=V2(p.grid).v[pair>>8u];
+        } else {
+            uint codes=word32(data+group*8u+h*4u);
+            f.scale=d*(0.25+0.5*float(meta>>28u));
+            [[unroll]] for(uint i=0;i<4;i++)
+                f.data[i]=U32(p.grid).v[((codes>>(8u*i))&255u)*2u];
+        }
+    }
+    return f;
+}
+
+uvec2 halves(vec4 a) {
+    return uvec2(packHalf2x16(a.xy),packHalf2x16(a.zw));
+}
+void stage16(Fragment f,uint row,uint h) {
+    [[unroll]] for(uint i=0;i<4;i++) {
+        uint dst=h*4u+i;
+        vec4 v;
+        if(!down) {
+            v=signed4(f.data[i],f.signs>>(4u*i));
+        } else if(format==42u) {
+            uint bits=f.data.x>>(8u*i);
+            v=vec4((uvec4(bits)>>uvec4(0,2,4,6))&3u)-1.0;
+        } else {
+            uint bits=f.data[i%2u]>>(4u*(i/2u));
+            uvec4 code=(uvec4(bits)>>uvec4(0,8,16,24))&15u;
+            dst=h*2u+i%2u+(i/2u)*4u;
+            if(format==6u) {
+                uint extra=f.signs>>((i/2u)*16u+(i%2u)*4u);
+                code|=((uvec4(extra)>>uvec4(0,1,2,3))&1u)<<4u;
+                v=vec4(code)-16.0;
+            } else {
+                v=vec4(table[code.x],table[code.y],table[code.z],table[code.w]);
+            }
+        }
+        W[row*pitch+dst]=halves(v*f.scale);
+    }
+}
+
+void main() {
+    uint t=gl_LocalInvocationIndex, sg=gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    uint n0=gl_WorkGroupID.x*tileRows;
+    Routes r=Routes(p.jobs+HEADER);
+    uvec2 tile=r.tiles[firstTile+gl_WorkGroupID.y];
+    uint expert=tile.y>>16u, count=tile.y&65535u;
+    if(t<count) ids[t]=U32(p.jobs+ASSIGNMENTS).v[tile.x+t];
+    if(format==20u && t<16u) table[t]=float(iq4[t]);
+    uint row=sg*16u+lane%16u, h=lane/16u;
+    uint64_t weights=r.weights[p.proj]+expert*r.bytes[p.proj];
+    uint64_t base=weights+(n0+row)*(down?stride:10u*blockBytes);
+    uint64_t x=r.inputs[p.proj], y=r.outputs[p.proj];
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc[width/16];
+    [[unroll]] for(uint i=0;i<width/16;i++)
+        acc[i]=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+    Fragment f=fetch16(base,0u,h);
+    barrier();
+    uint input4[loads];
+    vec4 a[loads];
+    uvec2 packed[loads];
+    bool loadX=width!=16u || t<128u;
+    if(loadX) [[unroll]] for(uint j=0;j<loads;j++) {
+        uint idx=ids[min(j*32u+t/8u,count-1u)];
+        input4[j]=(down?idx:idx/10u)*(K/4u)+t%8u;
+        if(packedX!=0u) packed[j]=V2(x).v[input4[j]];
+        else a[j]=F4(x).v[input4[j]];
+    }
+    for(uint col=0;col<K;col+=32u) {
+        // All waves consume X, so alternate its LDS slot. W belongs only
+        // to the producing wave. One workgroup barrier per 32 columns.
+        uint slot=((col/32u)%2u)*width*pitch;
+        if(loadX) [[unroll]] for(uint j=0;j<loads;j++)
+            X[slot+(j*32u+t/8u)*pitch+t%8u]=packedX!=0u ? packed[j] : halves(a[j]);
+        stage16(f,row,h);
+        barrier();
+        if(col+32u<K) {
+            if(loadX) [[unroll]] for(uint j=0;j<loads;j++) {
+                uint idx=input4[j]+col/4u+8u;
+                if(packedX!=0u) packed[j]=V2(x).v[idx];
+                else a[j]=F4(x).v[idx];
+            }
+            f=fetch16(base,col+32u,h);
+        }
+        [[unroll]] for(uint kk=0;kk<2;kk++) {
+            coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b;
+            coopMatLoad(b,W,sg*16u*pitch+kk*4u,pitch,gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for(uint i=0;i<width/16;i++) {
+                coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> act;
+                coopMatLoad(act,X,slot+i*16u*pitch+kk*4u,pitch,gl_CooperativeMatrixLayoutRowMajor);
+                acc[i]=coopMatMulAdd(act,b,acc[i]);
+            }
+        }
+        subgroupBarrier();
+    }
+
+    // Reuse each wave's W space for a 16x16 FP32 accumulator, then
+    // scatter four adjacent columns per store in original assignment order.
+    uint start=sg*16u*pitch;
+    [[unroll]] for(uint i=0;i<width/16;i++) {
+        coopMatStore(acc[i],W,start,8u,gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for(uint j=0;j<2;j++) {
+            uint e=lane+32u*j, tok=i*16u+e/4u;
+            if(tok<count) {
+                uint out4=(ids[tok]*p.rows+n0)/4u+sg*4u+e%4u;
+                V4U(y).v[out4]=uvec4(W[start+2u*e],W[start+2u*e+1u]);
+            }
+        }
+        subgroupBarrier();
+    }
+}

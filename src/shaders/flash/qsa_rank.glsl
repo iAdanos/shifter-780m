@@ -1,0 +1,181 @@
+// Shared windowed radix selection for up to 65536 nonnegative FP32 scores.
+// The caller supplies K/V pool scores in rows padded to a multiple of four.
+// Flash Next emits all winners in position order. Qwen4 emits the positions
+// above the cutoff first, then the earliest ties. Attention reduces in that
+// exact order, so merely matching the set of pools is not sufficient.
+const uint K = 512u;
+const uint BINS = 1024u;
+// One histogram per eight waves. Only the threshold bucket needs further
+// refinement, normally by a few dozen keys that fit in a single workgroup.
+shared uint hist[4*BINS], candidates[BINS], waves[128];
+shared uint cursor;
+shared uvec3 result;
+
+// On RDNA wave32 the second level is a single subgroup reduction.
+// Accommodate narrower software Vulkan subgroups down to eight lanes.
+uint exclusiveRank(uint value, uint sg, uint lane) {
+    uint inc = subgroupInclusiveAdd(value);
+    if (lane+1u == gl_SubgroupSize) waves[sg] = inc;
+    barrier();
+    uint prior = 0u;
+    for (uint base = 0u; base < 1024u/gl_SubgroupSize; base += gl_SubgroupSize) {
+        uint j = base+lane;
+        if (j < sg) prior += waves[j];
+    }
+    return inc-value + subgroupAdd(prior);
+}
+
+uint binOf(uint key, uint shift, bool window) {
+    // Cover sixteen common FP32 exponents, retaining six mantissa bits.
+    // A clipped edge bucket always falls back to full-width radix selection.
+    if (window) return clamp(key >> 17, 119u*64u, 135u*64u-1u) - 119u*64u;
+    return (key >> shift) & (BINS-1u);
+}
+
+void addKey(uint key, uint shift, bool window, uint stripe) {
+    uint b = binOf(key, shift, window);
+    // Bin zero follows from the total. In particular no atomics are needed
+    // for the many exact zeroes produced by the rectified indexer.
+    if (b != 0u) atomicAdd(hist[stripe+b], 1u);
+}
+
+#ifdef QSA_TIES_LAST
+// Match the original Qwen4 score_key for NaNs, signed zeros and negatives.
+uint nonnegative(uint x) {
+    return uintBitsToFloat(x) > 0.0 ? x : 0u;
+}
+uvec4 nonnegative(uvec4 x) {
+    return mix(uvec4(0), x, greaterThan(uintBitsToFloat(x), vec4(0)));
+}
+#else
+#define nonnegative(x) (x)
+#endif
+
+// Return the lower edge of the selected bucket and number of equal keys
+// to admit. A bucket can finish early if every member fits the budget.
+uvec2 threshold(uint token, uint n, uint t, uint sg, uint lane) {
+    uint prefix = 0u, mask = 0u, remaining = K, population = n;
+    uint shift = 17u, stripe = (sg & 3u)*BINS;
+    bool window = true, compact = false;
+    uint single = 0u;
+    bool valid = false;
+    for (;;) {
+        hist[t] = 0u; hist[t+BINS] = 0u;
+        hist[t+2u*BINS] = 0u; hist[t+3u*BINS] = 0u;
+        if (t == 0u) cursor = 0u;
+        barrier();
+        if (!compact && population <= BINS) {
+            if (mask == 0u) {
+                if (t < n) single = nonnegative(U32(QSA_DOTS).v[token*STRIDE+t]);
+            } else {
+                for (uint i = t; i < n; i += BINS) {
+                    uint key = nonnegative(U32(QSA_DOTS).v[token*STRIDE+i]);
+                    if ((key & mask) == prefix)
+                        candidates[atomicAdd(cursor,1u)] = key;
+                }
+                barrier();
+                if (t < population) single = candidates[t];
+            }
+            compact = true;
+            valid = t < population;
+        }
+        if (compact) {
+            if (valid && (single & mask) == prefix)
+                addKey(single, shift, window, stripe);
+        } else {
+            for (uint i = 4u*t; i < n; i += 4u*BINS) {
+                uvec4 keys = nonnegative(V4U(QSA_DOTS).v[(token*STRIDE+i)/4u]);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    if (i+j < n && (keys[j] & mask) == prefix)
+                        addKey(keys[j], shift, window, stripe);
+                }
+            }
+        }
+        barrier();
+        // Descending scan, one bin per lane.
+        uint b = BINS-1u-t;
+        uint c = hist[b]+hist[b+BINS]+hist[b+2u*BINS]+hist[b+3u*BINS];
+        uint before = exclusiveRank(c, sg, lane);
+        if (b == 0u) c = population-before;
+        if (before < remaining && remaining <= before+c)
+            result = uvec3(b, remaining-before, c);
+        barrier();
+        uvec3 chosen = result;
+        if (window && (chosen.x == 0u || chosen.x == BINS-1u)) {
+            window = false;
+            shift = 22u;
+            continue;
+        }
+        uint digit = chosen.x + (window ? 119u*64u : 0u);
+        prefix |= digit << shift;
+        mask = 0xffffffffu << shift;
+        remaining = chosen.y;
+        population = chosen.z;
+#ifdef QSA_TIES_LAST
+        // We need the exact cutoff to distinguish the two output spans.
+        if (shift == 0u)
+#else
+        if (population == remaining || shift == 0u)
+#endif
+            return uvec2(prefix, remaining);
+        window = false;
+        shift = shift > 10u ? shift-10u : 0u;
+    }
+}
+
+// A lane owns up to 64 consecutive blocks. Two masks encode all strictly
+// higher scores and all exact ties. A single packed scan gives both ranks
+// without a barrier for every block of 128 inputs.
+void emitRanks(uint token, uint n, uint t, uint sg, uint lane, uvec2 cut) {
+    uint chunks = (n+4095u)/4096u;
+    uint start = t*chunks*4u;
+    uvec2 above = uvec2(0), tied = uvec2(0);
+    for (uint j = 0u; j < chunks; ++j) {
+        uint i = start + 4u*j;
+        if (i >= n) break;
+        uvec4 v = nonnegative(V4U(QSA_DOTS).v[(token*STRIDE+i)/4u]);
+        uvec4 bits = uvec4(1u,2u,4u,8u) << (4u*(j & 7u));
+        bits = mix(uvec4(0), bits, lessThan(i+uvec4(0,1,2,3),uvec4(n)));
+        uvec4 hi = mix(uvec4(0), bits, greaterThan(v,uvec4(cut.x)));
+        uvec4 eq = mix(uvec4(0), bits, equal(v,uvec4(cut.x)));
+        above[j >> 3u] |= hi.x | hi.y | hi.z | hi.w;
+        tied[j >> 3u] |= eq.x | eq.y | eq.z | eq.w;
+    }
+    // Up to 65536 ties and at most K strictly greater scores.
+    uint ranks = (uint(bitCount(above.x) + bitCount(above.y)) << 17u)
+               + uint(bitCount(tied.x) + bitCount(tied.y));
+    uint prior = exclusiveRank(ranks, sg, lane);
+    uint ties = prior & 0x1ffffu;
+#ifdef QSA_TIES_LAST
+    // K - cut.y winners strictly above threshold. Both spans are stable.
+    uint outIdx = prior >> 17u;
+    [[unroll]] for (uint word = 0u; word < 2u; ++word) {
+        uint hits = above[word], same = tied[word];
+        while (hits != 0u) {
+            U32(QSA_KEEP).v[token*K+outIdx++] = start + 32u*word + uint(findLSB(hits));
+            hits &= hits-1u;
+        }
+        while (same != 0u && ties < cut.y) {
+            U32(QSA_KEEP).v[token*K+(K-cut.y)+ties++] = start + 32u*word + uint(findLSB(same));
+            same &= same-1u;
+        }
+    }
+#else
+    uint outIdx = (prior >> 17u) + min(ties,cut.y);
+    [[unroll]] for (uint word = 0u; word < 2u; ++word) {
+        uint hits = above[word], same = tied[word];
+        uint kept = min(ties,cut.y);
+        ties += bitCount(same);
+        if (ties <= cut.y) hits |= same;
+        else while (kept < cut.y) {
+            hits |= same & (0u-same);
+            same &= same-1u;
+            ++kept;
+        }
+        while (hits != 0u) {
+            U32(QSA_KEEP).v[token*K+outIdx++] = start + 32u*word + uint(findLSB(hits));
+            hits &= hits-1u;
+        }
+    }
+#endif
+}

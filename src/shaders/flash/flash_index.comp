@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Score two consecutive pooled keys against four neighboring queries per
+// wave. Keep the original FP32 dot order and independent four-head ReLUs.
+layout(local_size_x=128) in;
+layout(push_constant,scalar) uniform Params {
+    uint64_t pos,raw,pooled,query,qnorm,knorm,rot,dots,keep,rows;
+} p;
+
+void main() {
+    uint cell=gl_WorkGroupID.x*8u+gl_SubgroupID*2u;
+    uint token=gl_WorkGroupID.y*4u;
+    uint lane=gl_SubgroupInvocationID;
+    uint last=min(uint(p.rows)-1u,token+3u);
+    uint maxCells=(uint(F32(p.pos).v[65u*last])+1u)/4u;
+    if(cell>=maxCells) return;
+    vec4 keys[2];
+    [[unroll]] for(uint k=0;k<2;k++){
+        uint i=min(cell+k,maxCells-1u)*64u+lane*2u;
+        keys[k]=vec4(unpackHalf2x16(U32(p.pooled).v[i]),unpackHalf2x16(U32(p.pooled).v[i+1]));
+    }
+    [[unroll]] for(uint t=0;t<4;t++){
+        if(token+t>last) break;
+        uint full=(uint(F32(p.pos).v[65u*(token+t)])+1u)/4u;
+        vec2 scores=vec2(0);
+        [[unroll]] for(uint h=0;h<4;h++){
+            vec4 q=F4(p.query).v[(token+t)*128u+h*32u+lane];
+            scores+=max(vec2(0),subgroupAdd(vec2(dot(keys[0],q),dot(keys[1],q))));
+        }
+        if(subgroupElect()){
+            uint dst=(token+t)*65536u+cell;
+            if(cell<full) F32(p.dots).v[dst]=scores.x;
+            if(cell+1u<full) F32(p.dots).v[dst+1u]=scores.y;
+        }
+    }
+}

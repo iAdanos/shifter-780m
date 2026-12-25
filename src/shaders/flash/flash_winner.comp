@@ -1,0 +1,73 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#include "common.glsl"
+#include "flash_head.glsl"
+
+// All participants use the same compute queue. A dispatch barrier publishes
+// the final minimum; device-wide scope and its optional feature are unnecessary.
+
+// One lane per column across tiles. Stage one emits one (score, ID)
+// pair per workgroup. Stage two resolves ties by original vocabulary ID.
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint finish=0;
+shared float values[4];
+shared uint indices[4];
+const uint none=0xffffffffu;
+void take(inout float best,inout uint id,float v,uint token) {
+    if (v>best || (v==best && token<id) ||
+        (isnan(v) && (!isnan(best) || token<id))) {
+        id=token;
+        best=v;
+    }
+}
+void reduceWave(inout float best,inout uint id) {
+    uint nanID=subgroupMin(isnan(best) ? id : none);
+    float peak=subgroupMax(best);
+    uint winner=subgroupMin(best==peak ? id : none);
+    id=nanID!=none ? nanID : winner;
+    best=nanID!=none ? uintBitsToFloat(0x7fc00000u) : peak;
+}
+void main() {
+    uint row=gl_WorkGroupID.y;
+    U32 ctl=U32(head.control);
+    if (row>=ctl.v[0]) return;
+    uint tid=gl_LocalInvocationID.x, lane=gl_SubgroupInvocationID;
+    uint base=18u+row*256u;
+    float best=uintBitsToFloat(0xff800000u);
+    uint id=none;
+    if (finish!=0u) {
+        if (tid<(head.rows+127u)/128u) {
+            best=uintBitsToFloat(ctl.v[base+2u*tid]);
+            id=ctl.v[base+2u*tid+1u];
+        }
+    } else {
+        F32 scores=F32(head.outputData);
+        uint col=gl_GlobalInvocationID.x;
+        if (col<head.rows) {
+            for (uint offset=0u; offset+col<head.vocab; offset+=head.rows) {
+                uint n=min(head.rows,head.vocab-offset);
+                take(best,id,scores.v[offset*head.batch+row*n+col],offset+col);
+            }
+        }
+    }
+    reduceWave(best,id);
+    if (lane==0u) {
+        values[gl_SubgroupID]=best;
+        indices[gl_SubgroupID]=id;
+    }
+    barrier();
+    if (tid==0u) {
+        for (uint i=0u;i<4u;i++) take(best,id,values[i],indices[i]);
+        if (finish==0u) {
+            uint at=base+2u*gl_WorkGroupID.x;
+            ctl.v[at]=floatBitsToUint(best);
+            ctl.v[at+1u]=id;
+        } else {
+            ctl.v[10u+row]=id;
+            if (row+1u<head.batch && ctl.v[2u+row]!=id)
+                atomicMin(ctl.v[9],row+1u,gl_ScopeQueueFamily,
+                          gl_StorageSemanticsNone,gl_SemanticsRelaxed);
+        }
+    }
+}

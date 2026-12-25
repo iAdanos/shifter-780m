@@ -1,0 +1,142 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// GGML Q8_0 rows: one little-endian FP16 scale followed by 32 signed bytes.
+layout(constant_id = 0) const uint format = 8;
+#ifdef FLASH_VERIFY4
+layout(constant_id = 1) const uint width = 4;
+#else
+layout(constant_id = 1) const uint width = 1;
+#endif
+const int iq4[16] = int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+
+shared float table[16];
+layout(local_size_x = 128) in;
+#include "flash_next_jobs.glsl"
+#ifdef FLASH_VERIFY4
+// Specialize width (ID 1) to 8 for a single pass over a wide verifier tile.
+// The default is 4. Each wave unrolls two consecutive 128-column
+// strips and exposes both strips' independent loads before the dependent FMAs.
+// Keep the original accumulation order, including the final lane reduction.
+#include "flash_weight.glsl"
+
+void main() {
+    uint row=gl_WorkGroupID.x*gl_NumSubgroups+gl_SubgroupID;
+    if (row>=p.rows) return;
+    if (format==0u) {
+        F4 w=F4(WEIGHTS+uint64_t(row)*p.columns*4);
+        vec4 acc[width];
+        [[unroll]] for(uint t=0;t<width;t++) acc[t]=vec4(0);
+        for(uint i=gl_SubgroupInvocationID;i<p.columns/8;i+=32) {
+            vec4 a=w.v[2*i], b=w.v[2*i+1];
+            [[unroll]] for(uint t=0;t<width;t++)
+                acc[t]=fma(b,X4_AT(t).v[2*i+1],fma(a,X4_AT(t).v[2*i],acc[t]));
+        }
+        [[unroll]] for(uint t=0;t<width;t++) {
+            float total=subgroupAdd((acc[t].x+acc[t].y)+(acc[t].z+acc[t].w));
+            if (subgroupElect()) Y_AT(t).v[row]=total;
+        }
+        return;
+    }
+    uint stride=format==8u ? p.columns/32u*34u : p.columns/256u*210u;
+    uint64_t base=WEIGHTS+uint64_t(row)*stride;
+    vec4 acc[width];
+    [[unroll]] for (uint t=0;t<width;t++) acc[t]=vec4(0.0);
+    uint j=gl_SubgroupInvocationID;
+    for (;j+32u<p.columns/4u;j+=64u) {
+        vec4 a=verifyWeight(base,j);
+        vec4 b=verifyWeight(base,j+32u);
+        [[unroll]] for (uint t=0;t<width;t++) {
+            vec4 x=X4_AT(t).v[j];
+            vec4 y=X4_AT(t).v[j+32u];
+            acc[t]=fma(b,y,fma(a,x,acc[t]));
+        }
+    }
+    if (j<p.columns/4u) {
+        vec4 a=verifyWeight(base,j);
+        [[unroll]] for (uint t=0;t<width;t++) acc[t]=fma(a,X4_AT(t).v[j],acc[t]);
+    }
+    [[unroll]] for (uint t=0;t<width;t++) {
+        float total=subgroupAdd((acc[t].x+acc[t].y)+(acc[t].z+acc[t].w));
+        if (subgroupElect()) Y_AT(t).v[row]=total;
+    }
+}
+#else
+void main() {
+    if (format==20u) {
+        if (gl_LocalInvocationIndex<16) table[gl_LocalInvocationIndex]=float(iq4[gl_LocalInvocationIndex]);
+        barrier();
+    }
+    uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.rows) return;
+    uint token = TOKEN * width;
+    uint stride = format == 14u ? p.columns/256u*210u : format == 20u ? p.columns/32u*18u : format == 42u ? p.columns/64u*18u : p.columns/32u*34u;
+    uint64_t base = WEIGHTS + uint64_t(row) * stride;
+    float sum[width];
+    for (uint t=0; t<width; ++t) sum[t] = 0.0;
+    // Fetch four adjacent codes at once. GGUF blocks are only 2-byte aligned.
+    if (format == 8u && width == 1u) {
+        F4 x4 = F4(INPUT_DATA + uint64_t(token)*p.columns*4u);
+        vec4 acc = vec4(0);
+        uint j=gl_SubgroupInvocationID;
+        for (; j+96u<p.columns/4u; j+=128u) {
+            [[unroll]] for (uint u=0;u<4;u++) {
+                uint i=j+32u*u;
+                uint64_t b=base+(i/8u)*34u, a=b+2u+(i%8u)*4u;
+                uint bits=uint(U16(a).v[0]) | (uint(U16(a).v[1]) << 16);
+                vec4 value=vec4(ivec4(uvec4(bits)<<uvec4(24,16,8,0))>>24)*float(F16(b).v[0]);
+                acc=fma(value,x4.v[i],acc);
+            }
+        }
+        for (;j<p.columns/4u;j+=32u) {
+            uint64_t b=base+(j/8u)*34u, a=b+2u+(j%8u)*4u;
+            uint bits=uint(U16(a).v[0]) | (uint(U16(a).v[1]) << 16);
+            vec4 value=vec4(ivec4(uvec4(bits)<<uvec4(24,16,8,0))>>24)*float(F16(b).v[0]);
+            acc=fma(value,x4.v[j],acc);
+        }
+        sum[0]=(acc.x+acc.y)+(acc.z+acc.w);
+    } else {
+        F4 x4 = F4(INPUT_DATA + uint64_t(token)*p.columns*4u);
+        vec4 acc[width];
+        for (uint t=0;t<width;++t) acc[t]=vec4(0);
+        for (uint j=gl_SubgroupInvocationID; j<p.columns/4u; j+=gl_SubgroupSize) {
+            uint col = j*4u;
+            vec4 value;
+            if (format == 8u) {
+                uint64_t b = base + (col/32u)*34u;
+                uint64_t a = b + 2u + col%32u;
+                uint bits = uint(U16(a).v[0]) | (uint(U16(a).v[1]) << 16);
+                value = vec4(ivec4(uvec4(bits) << uvec4(24,16,8,0)) >> 24) * float(F16(b).v[0]);
+            } else if (format == 42u) {
+                uint64_t b = base + (col/64u)*18u;
+                uint bits = U8(b).v[2u+(j%16u)];
+                value = (vec4((uvec4(bits)>>uvec4(0,2,4,6)) & 3u)-1.0)*float(F16(b).v[0]);
+            } else if (format == 20u) {
+                uint64_t b = base + (col/32u)*18u;
+                uint64_t a = b + 2u + col%16u;
+                uint bits = (uint(U16(a).v[0]) | (uint(U16(a).v[1]) << 16)) >> (4u*((col/16u)%2u));
+                uvec4 code = (uvec4(bits)>>uvec4(0,8,16,24)) & 15u;
+                value = vec4(table[code.x],table[code.y],table[code.z],table[code.w])*float(F16(b).v[0]);
+            } else {
+                uint64_t b = base + (col/256u)*210u;
+                uint part = (col/128u)%2u, group = (col/32u)%4u;
+                uint64_t l = b + 64u*part + 32u*(group%2u) + col%32u;
+                uint64_t h = b + 128u + 32u*part + col%32u;
+                uint lo = uint(U16(l).v[0]) | (uint(U16(l).v[1]) << 16);
+                uint hi = uint(U16(h).v[0]) | (uint(U16(h).v[1]) << 16);
+                uint bits = ((lo >> (4u*(group/2u))) & 0x0f0f0f0fu) |
+                            (((hi >> (2u*group)) & 0x03030303u) << 4u);
+                float scale = float(F16(b+208u).v[0])*float(I8(b).v[192u+(col%256u)/16u]);
+                value = (vec4((uvec4(bits)>>uvec4(0,8,16,24)) & 63u)-32.0)*scale;
+            }
+            for (uint t=0;t<width;++t) acc[t] = fma(value,X4_AT(t).v[j],acc[t]);
+        }
+        for (uint t=0;t<width;++t) sum[t] = (acc[t].x+acc[t].y)+(acc[t].z+acc[t].w);
+    }
+    for (uint t=0; t<width; ++t) {
+        float total = subgroupAdd(sum[t]);
+        if (subgroupElect())
+            Y_AT(t).v[row] = total;
+    }
+}
+#endif

@@ -1,0 +1,48 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_vote : require
+#include "common.glsl"
+#include "flash_head.glsl"
+
+// All participants use the same compute queue. A dispatch barrier publishes
+// the final minimum; device-wide scope and its optional feature are unnecessary.
+
+#ifdef FLASH_SELECT_WIDTH
+layout(local_size_x=32) in;
+void main() {
+    // All eight records are overwritten, including on command buffer replay.
+    uint i=gl_LocalInvocationID.x;
+    if (i>=8u) return; // Dispatch records exist only for verifier widths 1..8.
+    uint width=U32(head.control).v[0];
+    if (i==0u) U32(head.control).v[9]=width;
+    uint tiles=(head.vocab+head.rows-1u)/head.rows;
+    U32 commands=U32(head.indirect);
+    commands.v[3u*i]=(width==i+1u) ? (head.rows+7u)/8u : 0u;
+    commands.v[3u*i+1u]=tiles-U32(head.control).v[1];
+    commands.v[3u*i+2u]=1u;
+}
+#else
+layout(local_size_x=128) in;
+void main() {
+    uint row=gl_WorkGroupID.y;
+    uint id=U32(head.control).v[2u+row];
+    uint count=U32(head.control).v[1];
+    if (id>=count*head.rows) return;
+    // Pilot tiles are full, contiguous [tile,token,column]. Leave ties
+    // and IDs outside the pilot to the usual full-vocabulary selection.
+    uint base=row*head.rows;
+    uint stride=head.batch*head.rows;
+    F32 logits=F32(head.outputData);
+    float proposal=logits.v[(id/head.rows)*stride+base+id%head.rows];
+    bool beaten=false;
+    for(uint tile=0u;tile<count;tile++) {
+        for(uint col=gl_GlobalInvocationID.x;col<head.rows;col+=gl_NumWorkGroups.x*128u)
+            beaten = (logits.v[tile*stride+base+col] > proposal) || beaten;
+    }
+    // Keep the mismatch row itself. Its true winner may be in the tail.
+    if (subgroupAny(beaten) && subgroupElect())
+        atomicMin(U32(head.control).v[0],row+1u,gl_ScopeQueueFamily,
+                  gl_StorageSemanticsNone,gl_SemanticsRelaxed);
+}
+#endif

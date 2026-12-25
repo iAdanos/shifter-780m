@@ -1,0 +1,57 @@
+#version 460
+#include "common.glsl"
+
+// Short verification tiles, 2..8 tokens and ten choices per token. A
+// repeated expert should cost one read of its weights even for 5..7 hits.
+// Emit adjacent groups of gate and up jobs for the same IQ pipeline.
+layout(local_size_x=128) in;
+layout(push_constant,scalar) uniform Params {
+    uint64_t ids, count, desc, gate, up, down, gateSize, upSize, downSize, x, act, outputData;
+} p;
+struct Job { uint64_t w,x,y; };
+layout(buffer_reference,scalar,buffer_reference_align=8) buffer Jobs { Job job[]; };
+
+// Eight pairs of indirect commands, then one (gate+up,down) list pair
+// per width. See flash_exact.hpp. Counts are overwritten even if zero.
+shared uint hist[512], starts[512], groups[9];
+void main() {
+    uint t=gl_LocalInvocationIndex;
+    uint jobs=uint(p.count)&65535u, batch=jobs/10u;
+    if(t<9u) groups[t]=0;
+    for(uint i=t;i<512u;i+=128u) hist[i]=0;
+    barrier();
+    uint id=0, rank=0;
+    if(t<jobs) {
+        id=U32(p.ids).v[t];
+        rank=atomicAdd(hist[id],1u);
+    }
+    barrier();
+    if(t<jobs && rank==0u) {
+        // Usually n<=batch. Repeated IDs within a single token (e.g.
+        // router fallback) still produce bounded runs and distinct outputs.
+        uint n=hist[id], wide=n/batch, tail=n%batch;
+        uint a=wide>0u ? atomicAdd(groups[batch],wide) : 0u;
+        uint b=tail>0u ? atomicAdd(groups[tail],1u) : 0u;
+        starts[id]=(a<<16u)|b;
+    }
+    barrier();
+    if(t<8u) {
+        uint n=groups[t+1u];
+        U32(p.desc).v[6u*t]=160u;
+        U32(p.desc).v[6u*t+1u]=2u*n;
+        U32(p.desc).v[6u*t+2u]=1u;
+        U32(p.desc).v[6u*t+3u]=640u;
+        U32(p.desc).v[6u*t+4u]=n;
+        U32(p.desc).v[6u*t+5u]=1u;
+    }
+    if(t>=jobs) return;
+    uint left=hist[id]-rank+rank%batch;
+    uint width=min(left,batch);
+    uint index=width==batch ? (starts[id]>>16u)+rank/batch : starts[id]&65535u;
+    uint slot=(width-1u)*240u, j=rank%batch;
+    uint64_t inputAddr=p.x+(t/10u)*10240u, act=p.act+t*2560u;
+    Jobs buf=Jobs(p.desc+192u);
+    buf.job[slot+2u*index*width+j]=Job(p.gate+id*p.gateSize,inputAddr,act);
+    buf.job[slot+(2u*index+1u)*width+j]=Job(p.up+id*p.upSize,inputAddr,act+jobs*2560u);
+    buf.job[slot+160u+index*width+j]=Job(p.down+id*p.downSize,act,p.outputData+t*10240u);
+}

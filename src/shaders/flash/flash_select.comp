@@ -1,0 +1,27 @@
+#version 460
+// Flash Next QSA op 24. Dispatch (1, tokens, 1) with the same 72-byte
+// push constants as flash_qsa. Scores are nonnegative FP32 bit patterns.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=1024) in;
+layout(push_constant,scalar) uniform Params {
+    uint64_t pos,raw,pooled,query,qnorm,knorm,rot,dots,keep;
+} p;
+
+const uint STRIDE = 65536u;
+#define QSA_DOTS p.dots
+#define QSA_KEEP p.keep
+#include "qsa_rank.glsl"
+
+void main() {
+    uint token = gl_WorkGroupID.y;
+    uint n = (uint(F32(p.pos).v[65u*token])+1u)/4u;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint t = sg*gl_SubgroupSize+lane;
+    if (n <= K) {
+        if (t < n) U32(p.keep).v[token*K+t] = t;
+        return;
+    }
+    uvec2 cut = threshold(token, n, t, sg, lane);
+    emitRanks(token, n, t, sg, lane, cut);
+}

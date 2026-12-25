@@ -1,0 +1,73 @@
+#version 460
+#include "common.glsl"
+#include "flash_group.glsl"
+// Group once for all three projections. An assignment is a flattened
+// (token, top-k slot) index, so the final scatter needs no inverse sort.
+layout(local_size_x=256) in;
+layout(constant_id=0) const uint width=64;
+// 0 keeps the two-list plan. A 128-thread tiny tile covers 64 output
+// rows and therefore needs twice as many X groups as the 256-thread tile.
+layout(constant_id=1) const uint tinyThreads=0;
+layout(push_constant,scalar) uniform Params {
+    uint64_t ids, count, desc, gate, up, down, gateSize, upSize, downSize, x, act, outputData;
+} p;
+// At width 64, at most 640 + 512 wide tiles, then up to 512
+// tails at slot 2048. Their end (20640 bytes) leaves room for three
+// indirect tail commands at byte 24576 before the IDs at byte 32768.
+const uint tailCommands = 24576u;
+const uint firstTail = 2048u;
+// Even if every expert has an incomplete wide tile, 1152 < 1536.
+// Each expert contributes at most one tail, in exactly one of the lists.
+const uint firstTiny=1536u;
+const uint tinyCommands=24640u;
+shared uint hist[512], cursor[512], positions, tileCount, smallCount, tinyCount;
+void main() {
+    uint t=gl_LocalInvocationIndex, jobs=uint(p.count)&65535u;
+    Routes r=Routes(p.desc+HEADER);
+    if(t==0) { positions=0; tileCount=0; smallCount=0; if(tinyThreads!=0u) tinyCount=0; }
+    for(uint i=t;i<512;i+=256) hist[i]=0;
+    barrier();
+    for(uint i=t;i<jobs;i+=256) atomicAdd(hist[U32(p.ids).v[i]],1);
+    barrier();
+    for(uint e=t;e<512;e+=256) {
+        uint n=hist[e];
+        if(n==0) continue;
+        uint first=atomicAdd(positions,n);
+        cursor[e]=first;
+        uint tail=n%width;
+        uint singles=uint(tail>0u && tail<=32u);
+        uint large=(n+width-1u)/width-singles;
+        uint k=atomicAdd(tileCount,large);
+        for(uint i=0;i<large;i++) {
+            uint off=i*width;
+            r.tiles[k+i]=uvec2(first+off,(e<<16)|min(width,n-off));
+        }
+        if(singles>0u) {
+            uint slot;
+            if(tinyThreads!=0u && tail<=16u) slot=firstTiny+atomicAdd(tinyCount,1u);
+            else slot=firstTail+atomicAdd(smallCount,1u);
+            r.tiles[slot]=uvec2(first+n-tail,(e<<16)|tail);
+        }
+    }
+    barrier();
+    if(t<3) {
+        U32(p.desc).v[3*t]=t==2?20u:5u;
+        U32(p.desc).v[3*t+1]=tileCount;
+        U32(p.desc).v[3*t+2]=1;
+        U32(p.desc+tailCommands).v[3*t]=t==2?20u:5u;
+        U32(p.desc+tailCommands).v[3*t+1]=smallCount;
+        U32(p.desc+tailCommands).v[3*t+2]=1;
+        if(tinyThreads!=0u) {
+            // Always clear the indirect Y count on an empty list.
+            U32(p.desc+tinyCommands).v[3*t]=(t==2?20u:5u)*(tinyThreads==128u?2u:1u);
+            U32(p.desc+tinyCommands).v[3*t+1]=tinyCount;
+            U32(p.desc+tinyCommands).v[3*t+2]=1;
+        }
+        r.weights[t]=t==0?p.gate:t==1?p.up:p.down;
+        r.bytes[t]=t==0?p.gateSize:t==1?p.upSize:p.downSize;
+        r.inputs[t]=t==2?p.act:p.x;
+        r.outputs[t]=t==0?p.act:t==1?p.act+jobs*2560u:p.outputData;
+    }
+    for(uint i=t;i<jobs;i+=256)
+        U32(p.desc+ASSIGNMENTS).v[atomicAdd(cursor[U32(p.ids).v[i]],1)]=i;
+}

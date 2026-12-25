@@ -1,0 +1,150 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Q8_0 and Q6_K prefill, 128 rows x 128 tokens per workgroup. Each wave
+// accumulates a 32 x 64 rectangle. Match flash_gemm's half conversion and
+// K order, including for the final partial output tile.
+layout(local_size_x=256) in;
+layout(constant_id=0) const uint format=8;
+layout(push_constant,scalar) uniform Params {uint64_t w,x,y; uint k,n,batch;} p;
+
+const uint pitch=9u; // LDS row has 32 halfs and 8 bytes of padding.
+shared uvec2 W[128*9];
+shared uvec2 X[128*9];
+
+uvec2 halves(vec4 a) {
+    return uvec2(packHalf2x16(a.xy),packHalf2x16(a.zw));
+}
+
+// GGUF rows are 2-byte aligned. Read four full dwords in one vector load,
+// then splice in the fifth only if needed. The aligned case rereads the
+// last dword so even the final block fits in the original allocation.
+uvec4 load16(uint64_t a) {
+    uint64_t base=a & ~uint64_t(3);
+    uint shift=uint(a & uint64_t(2))>>1u;
+    uvec4 v=V4U(base).v[0];
+    uint last=U32(base).v[3u+shift];
+    return shift==0u?v:(v>>16u)|(uvec4(v.yzw,last)<<16u);
+}
+
+struct Codes { uvec4 low, high; float scale; };
+Codes fetch(uint64_t row,uint col,uint h) {
+    Codes w;
+    if(format==8u) {
+        uint64_t b=row+(col/32u)*34u;
+        w.low=load16(b+2u+16u*h);
+        w.high=uvec4(0);
+        w.scale=float(F16(b).v[0]);
+    } else {
+        uint64_t b=row+(col/256u)*210u;
+        uint part=(col/128u)%2u,group=(col/32u)%4u;
+        w.low=load16(b+64u*part+32u*(group%2u)+16u*h);
+        w.high=load16(b+128u+32u*part+16u*h);
+        w.scale=float(F16(b+208u).v[0])*float(I8(b).v[192u+(col%256u)/16u+h]);
+    }
+    return w;
+}
+
+void main() {
+    uint tid=gl_LocalInvocationIndex,sg=gl_SubgroupID;
+    // Neighboring workgroups reuse the same activation rows. Keep
+    // the final partial group compact even when N is not tile aligned.
+    const uint groupRows=32u;
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint span=groupRows*gl_NumWorkGroups.y,first=(linear/span)*groupRows;
+    uint rem=linear%span,sw=min(groupRows,gl_NumWorkGroups.x-first);
+    uint n0=(first+rem%sw)*128u,t0=(rem/sw)*128u;
+    uint r=tid/2u,h=tid%2u;
+    uint wrow=min(n0+r,p.n-1u),token=min(t0+r,p.batch-1u);
+    uint stride=format==8u?p.k/32u*34u:p.k/256u*210u;
+    uint64_t row=p.w+uint64_t(wrow)*stride;
+#ifdef FLASH_GEMM_PACKED_X
+    V4 x=V4(p.x+uint64_t(token)*p.k*2u);
+#else
+    F4 x=F4(p.x+uint64_t(token)*p.k*4u);
+#endif
+    uint nr=(sg%4u)*32u,mt=(sg/4u)*64u;
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> acc[2][4];
+    [[unroll]] for(uint j=0;j<2;j++)
+        [[unroll]] for(uint i=0;i<4;i++)
+            acc[j][i]=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+
+    Codes w=fetch(row,0u,h);
+#ifdef FLASH_GEMM_PACKED_X
+    uvec4 a[2];
+    [[unroll]] for(uint i=0;i<2;i++) a[i]=x.v[h*2u+i];
+#else
+    vec4 a[4];
+    [[unroll]] for(uint i=0;i<4;i++) a[i]=x.v[h*4u+i];
+#endif
+    for(uint col=0;col<p.k;col+=32u) {
+        if(col!=0u) barrier();
+        uvec4 bits=w.low;
+        if(format==14u) {
+            uint group=(col/32u)%4u;
+            bits=((w.low>>(4u*(group/2u)))&0x0f0f0f0fu) |
+                 (((w.high>>(2u*group))&0x03030303u)<<4u);
+        }
+        [[unroll]] for(uint i=0;i<4;i++) {
+            vec4 value;
+            if(format==8u)
+                value=vec4(ivec4(uvec4(bits[i])<<uvec4(24,16,8,0))>>24);
+            else
+                value=vec4((uvec4(bits[i])>>uvec4(0,8,16,24))&63u)-32.0;
+            W[r*pitch+h*4u+i]=halves(value*w.scale);
+#ifdef FLASH_GEMM_PACKED_X
+            X[r*pitch+h*4u+i]=(i%2u)==0u?a[i/2u].xy:a[i/2u].zw;
+#else
+            X[r*pitch+h*4u+i]=halves(a[i]);
+#endif
+        }
+        barrier();
+
+        uint next=min(col+32u,p.k-32u);
+        w=fetch(row,next,h);
+#ifdef FLASH_GEMM_PACKED_X
+        [[unroll]] for(uint i=0;i<2;i++) a[i]=x.v[next/8u+h*2u+i];
+#else
+        [[unroll]] for(uint i=0;i<4;i++) a[i]=x.v[next/4u+h*4u+i];
+#endif
+        [[unroll]] for(uint kk=0;kk<2;kk++) {
+            coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b0,b1;
+            coopMatLoad(b0,W,nr*pitch+kk*4u,pitch,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1,W,(nr+16u)*pitch+kk*4u,pitch,gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for(uint i=0;i<4;i++) {
+                coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> act;
+                coopMatLoad(act,X,(mt+i*16u)*pitch+kk*4u,pitch,gl_CooperativeMatrixLayoutRowMajor);
+                acc[0][i]=coopMatMulAdd(act,b0,acc[0][i]);
+                acc[1][i]=coopMatMulAdd(act,b1,acc[1][i]);
+            }
+        }
+    }
+
+    // Only the ragged edge requires staging through shared memory.
+    F32 outData=F32(p.y);
+    if(n0+128u<=p.n && t0+128u<=p.batch) {
+        [[unroll]] for(uint i=0;i<4;i++) {
+            uint off=(t0+mt+i*16u)*p.n+n0+nr;
+            coopMatStore(acc[0][i],outData.v,off,p.n,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[1][i],outData.v,off+16u,p.n,gl_CooperativeMatrixLayoutRowMajor);
+        }
+    } else {
+        barrier();
+        for(uint i=0;i<4;i++) {
+            coopMatStore(acc[0][i],W,sg*128u,8u,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[1][i],X,sg*128u,8u,gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for(uint e=gl_SubgroupInvocationID;e<256;e+=32u) {
+                uint t=t0+mt+i*16u+e/16u,n=n0+nr+e%16u;
+                uint offset=sg*128u+e/2u;
+                if(t<p.batch && n<p.n) outData.v[t*p.n+n]=uintBitsToFloat(W[offset][e%2u]);
+                if(t<p.batch && n+16u<p.n) outData.v[t*p.n+n+16u]=uintBitsToFloat(X[offset][e%2u]);
+            }
+            subgroupBarrier();
+        }
+    }
+}

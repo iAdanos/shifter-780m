@@ -1,0 +1,155 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Exact FP32 verification using the resident flash_repack.hpp layout.
+// Args as for flash_repack, K divisible by 512, one complete token tile.
+// Grid (ceil(rows / (waves * rowTile)), 1, 1). Each wave computes rowTile
+// rows, sharing each input across those rows and each weight across T.
+#ifdef FN_VERIFY_WIDE
+layout(local_size_x=256) in;
+#else
+layout(local_size_x=128) in;
+#endif
+layout(constant_id=0) const uint format=8;
+layout(constant_id=1) const uint width=4;
+#ifdef FLASH_HEAD_TAIL
+const uint rowTile=2;
+#else
+layout(constant_id=2) const uint rowTile=2;
+#endif
+#ifdef FLASH_HEAD_TAIL
+#include "flash_head.glsl"
+layout(buffer_reference,scalar,buffer_reference_align=8) readonly buffer TileTable { uint64_t v[]; };
+struct Args {
+    uint64_t weights,inputData,outputData;
+    uint columns,rows;
+};
+Args p;
+#else
+layout(push_constant,scalar) uniform Params {
+    uint64_t weights,inputData,outputData;
+    uint columns,rows;
+} p;
+#endif
+
+// The LDS tile shares an activation read among four or eight waves.
+// A single 512-column tile occupies 10 to 14 KiB for 5 to 7 tokens.
+#ifdef FN_Q6_FULL
+// Q6_K or Q8_0, width one, K=2560. Reuse 10 KiB across all five weight chunks.
+shared vec4 inputs[640u];
+#else
+shared vec4 inputs[width*128u];
+#endif
+
+struct Codes { uvec4 bits; vec4 scale; };
+
+// Each lane owns four dwords from consecutive 128-column strips. Gather
+// the packed codes first, delaying expansion to FP32 until the inner FMA.
+Codes fetch(uint chunk,uint total,uint lane) {
+    Codes c;
+    if(format==8u) {
+        c.bits=V4(p.weights).v[chunk*32u+lane];
+        uvec2 s=V2(p.weights+512u*total).v[chunk*4u+lane/8u];
+        c.scale=vec4(unpackHalf2x16(s.x),unpackHalf2x16(s.y));
+    } else {
+        // Two Q6_K blocks per chunk, two packed 24-bit quartets per lane.
+        // The scale plane interleaves corresponding signed scales from
+        // both halves of a block. Each block retains its own FP16 d.
+        vec2 d=unpackHalf2x16(U32(p.weights+416u*total).v[chunk]);
+        [[unroll]] for(uint i=0;i<2;i++) {
+            uint b=chunk*2u+i;
+            uint lo=U32(p.weights).v[b*32u+lane];
+            uint hi=uint(U16(p.weights+256u*total).v[b*32u+lane]);
+            uint s=uint(U16(p.weights+384u*total).v[b*8u+lane/4u]);
+            c.bits[i*2u]=lo;
+            c.bits[i*2u+1u]=(lo>>24u)|(hi<<8u);
+            c.scale[i*2u]=d[i]*float(int(s<<24u)>>24);
+            c.scale[i*2u+1u]=d[i]*float(int(s<<16u)>>24);
+        }
+    }
+    return c;
+}
+
+vec4 decode(uint bits,float scale) {
+    if(format==8u)
+        return vec4(ivec4(uvec4(bits)<<uvec4(24,16,8,0))>>24)*scale;
+    return vec4(ivec4(uvec4(bits)<<uvec4(26,20,14,8))>>26)*scale;
+}
+
+void main() {
+#ifdef FLASH_HEAD_TAIL
+    uint tile=U32(head.control).v[1]+gl_WorkGroupID.y;
+    uint offset=tile*head.rows;
+    // Earlier tiles retain the original batch stride, even for width=1.
+    p.weights=TileTable(head.table).v[tile];
+    p.inputData=head.inputData;
+    p.outputData=head.outputData+uint64_t(offset)*head.batch*4u;
+    p.columns=head.columns;
+    p.rows=min(head.rows,head.vocab-offset);
+    if(gl_WorkGroupID.x*8u>=p.rows) return;
+#endif
+    uint lane=gl_SubgroupInvocationID, tid=gl_LocalInvocationIndex;
+#ifdef FN_VERIFY_WIDE
+    uint first=(gl_WorkGroupID.x*8u+gl_SubgroupID)*rowTile;
+#else
+    uint first=(gl_WorkGroupID.x*4u+gl_SubgroupID)*rowTile;
+#endif
+    uint chunks=p.columns/512u, total=p.rows*chunks;
+    vec4 acc[rowTile][width];
+    [[unroll]] for(uint r=0;r<rowTile;r++)
+        [[unroll]] for(uint t=0;t<width;t++) acc[r][t]=vec4(0.0);
+
+#ifdef FN_Q6_FULL
+    [[unroll]] for(uint j=0;j<5;j++)
+        inputs[j*128u+tid]=F4(p.inputData).v[j*128u+tid];
+    barrier();
+#endif
+    for(uint i=0;i<chunks;i++) {
+        Codes w[rowTile];
+        [[unroll]] for(uint r=0;r<rowTile;r++) {
+            uint row=min(first+r,p.rows-1u);
+            w[r]=fetch(row*chunks+i,total,lane);
+        }
+#ifndef FN_Q6_FULL
+        {
+            // No wave exits before these barriers, even on a short N tile.
+            if(i!=0u) barrier();
+#ifdef FN_VERIFY_WIDE
+            [[unroll]] for(uint t=0;t<width;t+=2u) {
+                uint token=t+tid/128u;
+                if(token<width)
+                    inputs[t*128u+tid]=F4(p.inputData).v[(token*chunks+i)*128u+tid%128u];
+            }
+#else
+            [[unroll]] for(uint t=0;t<width;t++)
+                inputs[t*128u+tid]=F4(p.inputData).v[(t*chunks+i)*128u+tid];
+#endif
+            barrier();
+        }
+#endif
+        [[unroll]] for(uint j=0;j<4;j++) {
+            vec4 weight[rowTile];
+            [[unroll]] for(uint r=0;r<rowTile;r++)
+                weight[r]=decode(w[r].bits[j],w[r].scale[j]);
+            [[unroll]] for(uint t=0;t<width;t++) {
+                uint x=j*32u+lane;
+#ifdef FN_Q6_FULL
+                vec4 value=inputs[i*128u+x];
+#else
+                vec4 value=inputs[t*128u+x];
+#endif
+                [[unroll]] for(uint r=0;r<rowTile;r++)
+                    acc[r][t]=fma(weight[r],value,acc[r][t]);
+            }
+        }
+    }
+    [[unroll]] for(uint t=0;t<width;t++) {
+        [[unroll]] for(uint r=0;r<rowTile;r++) {
+            vec4 v=acc[r][t];
+            float sum=subgroupAdd((v.x+v.y)+(v.z+v.w));
+            if(subgroupElect() && first+r<p.rows)
+                F32(p.outputData).v[t*p.rows+first+r]=sum;
+        }
+    }
+}

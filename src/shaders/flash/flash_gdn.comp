@@ -1,0 +1,110 @@
+#version 460
+// Flash Next batched GDN (prompt op 19, no verification snapshots).
+// Each wave updates four consecutive state rows. The LDS variant groups
+// eight waves from the same head, reducing the launch from 1536 to 192 groups.
+#include "common.glsl"
+#extension GL_EXT_control_flow_attributes : require
+#ifdef FN_GDN_LDS8
+layout(local_size_x = 32*8u) in;
+shared vec4 rowsQ[32*8u], rowsK[32*8u];
+#else
+layout(local_size_x = 32) in;
+#endif
+
+struct Params { uint64_t a,b,c,d,e,f,g,h,i,j,k,l; };
+layout(push_constant, scalar) uniform PC { Params args; } pc;
+
+#ifndef GDN_UNROLL
+#define GDN_UNROLL 1
+#endif
+
+// Each column holds the original vec4 for one row at this lane. Keep the
+// same FP32 dot products and wave reductions as the single-row recurrence.
+vec4 project(mat4 s, vec4 x) {
+    return subgroupAdd(vec4(dot(x, s[0]), dot(x, s[1]),
+                            dot(x, s[2]), dot(x, s[3])));
+}
+
+void advance(inout mat4 s, vec4 q, vec4 k, uint step,
+             vec2 gates, vec4 v, inout vec4 outLane) {
+    vec2 g = subgroupShuffle(gates, step);
+    vec4 value = subgroupShuffle(v, step);
+    s *= g.x;
+    vec4 delta = (value - project(s, k)) * g.y;
+    s[0] += k * delta.x;
+    s[1] += k * delta.y;
+    s[2] += k * delta.z;
+    s[3] += k * delta.w;
+    vec4 y = project(s, q);
+    if (gl_SubgroupInvocationID == step) outLane = y;
+}
+
+void main() {
+    Params p = pc.args;
+#ifdef FN_GDN_LDS8
+    uint group = gl_WorkGroupID.x*8u + gl_SubgroupID, lane = gl_SubgroupInvocationID;
+#else
+    uint group = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID;
+#endif
+    uint head = group / 32u;
+    uint idx = group * 128u + lane;
+    uint q0 = (head % 16u) * 32u + lane;
+    uint count = uint(p.e);
+    float bias = F32(p.c).v[head], a = F32(p.d).v[head];
+    mat4 s = mat4(F4(p.a).v[idx], F4(p.a).v[idx + 32u],
+                  F4(p.a).v[idx + 64u], F4(p.a).v[idx + 96u]);
+
+    // One lane prepares the gates and values for one token. All lanes take
+    // part in every reduction, including a partial final tile.
+    for (uint base = 0u; base < count; base += 32u) {
+        uint n = min(count - base, 32u);
+        uint token = base + min(lane, n - 1u);
+        uint gate = token * 48u + head;
+        float z = F32(p.f).v[gate] + bias;
+        vec2 gates = vec2(exp(a * (max(z, 0.0) + log(1.0 + exp(-abs(z))))),
+                          sigmoid(F32(p.g).v[gate]));
+        vec4 v = F4(p.b).v[token * 2560u + 1024u + group];
+        vec4 outLane = vec4(0.0);
+#ifdef FN_GDN_LDS8
+        // Load one token per wave. Every wave consumes the same rows in
+        // order. Wait before reusing the tile, including across base steps.
+        for (uint block=0u; block<n; block+=8u) {
+            uint which=block+gl_SubgroupID;
+            uint slot=32u*gl_SubgroupID+lane;
+            uint pos=(base+min(which,n-1u))*2560u+q0;
+            if (block>0u || base>0u) barrier();
+            rowsQ[slot]=F4(p.b).v[pos];
+            rowsK[slot]=F4(p.b).v[pos+512u];
+            barrier();
+            for (uint j=0u; j<min(8u,n-block); j++)
+                advance(s,rowsQ[j*32u+lane],rowsK[j*32u+lane],block+j,gates,v,outLane);
+        }
+#else
+        uint t = 0u;
+        for (; t + GDN_UNROLL <= n; t += GDN_UNROLL) {
+            // Issue multiple independent loads before the dependent updates.
+            vec4 q[GDN_UNROLL], k[GDN_UNROLL];
+            [[unroll]] for (uint u = 0u; u < GDN_UNROLL; ++u) {
+                uint pos = (base + t + u) * 2560u + q0;
+                q[u] = F4(p.b).v[pos];
+                k[u] = F4(p.b).v[pos + 512u];
+            }
+            [[unroll]] for (uint u = 0u; u < GDN_UNROLL; ++u)
+                advance(s, q[u], k[u], t + u, gates, v, outLane);
+        }
+#if GDN_UNROLL > 1
+        for (; t < n; ++t) {
+            uint pos = (base + t) * 2560u + q0;
+            advance(s, F4(p.b).v[pos], F4(p.b).v[pos + 512u], t, gates, v, outLane);
+        }
+#endif
+#endif
+        if (lane < n)
+            F4(p.h).v[token * 1536u + group] = outLane * inversesqrt(128.0);
+    }
+
+    F4(p.a).v[idx]       = s[0];
+    F4(p.a).v[idx + 32u] = s[1];
+    F4(p.a).v[idx + 64u] = s[2];
+    F4(p.a).v[idx + 96u] = s[3];
+}

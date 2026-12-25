@@ -584,6 +584,33 @@ void Gpu::begin() {
   recording_ = true;
 }
 
+void Gpu::begin_reusable(VkCommandBuffer &cmd) {
+  if (recording_) throw Error("begin_reusable while recording");
+  if (cmd == VK_NULL_HANDLE) {
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool_;
+    ai.commandBufferCount = 1;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    check(vkAllocateCommandBuffers(device_, &ai, &cmd), "vkAllocateCommandBuffers(reusable)");
+  } else {
+    check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(reusable)");
+  }
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(reusable)");
+  cmd_ = cmd;
+  vkCmdResetQueryPool(cmd_, timestamps_, 0, maxTimestamps);
+  recording_ = true;
+}
+
+void Gpu::replay_wait(VkCommandBuffer cmd) {
+  if (recording_ || !cmd) throw Error("invalid replay");
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit(replay)");
+  wait();
+}
+
 void Gpu::begin_aux() {
   if (recording_)
     throw Error("begin_aux() while recording");

@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Small-batch Flash Next HC up (Q8_0, K=320, N=10240) and gated mix.
+// One wave32 per output channel. Dispatch (640,1,1) after SiLU.
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint repacked=0;
+layout(constant_id=1) const uint width=1;
+layout(push_constant,scalar) uniform Params {
+    uint64_t weights, lo, norm, outputData;
+} p;
+
+vec4 weight4(uint row,uint j) {
+    uint block=row*10u+j/8u;
+    uint bits;
+    float d;
+    if(repacked!=0u) {
+        // K<512, so flash_repack.hpp emits only its contiguous tail planes.
+        bits=U32(p.weights).v[row*80u+j];
+        d=float(F16(p.weights+10240u*320u).v[block]);
+    } else {
+        uint word=block*17u+1u+(j%8u)*2u;
+        bits=uint(U16(p.weights).v[word])|(uint(U16(p.weights).v[word+1u])<<16u);
+        d=float(F16(p.weights).v[block*17u]);
+    }
+    return vec4(ivec4(uvec4(bits)<<uvec4(24,16,8,0))>>24)*d;
+}
+
+void main() {
+    uint channel=gl_WorkGroupID.x*4u+gl_SubgroupID;
+    uint lane=gl_SubgroupInvocationID;
+    // The four streams share all three input strips. Match the vec4 FMA
+    // sequence and wave reduction of the standalone Q8_0 GEMV exactly.
+    vec4 sums[4][width];
+    [[unroll]] for(uint s=0;s<4;s++) {
+        uint row=channel+s*2560u;
+        vec4 a=weight4(row,lane), b=weight4(row,lane+32u);
+        [[unroll]] for(uint t=0;t<width;t++) {
+            vec4 x0=F4(p.lo).v[t*80u+lane], x1=F4(p.lo).v[t*80u+lane+32u];
+            sums[s][t]=fma(b,x1,fma(a,x0,vec4(0.0)));
+        }
+    }
+    if(lane<16u) {
+        [[unroll]] for(uint s=0;s<4;s++) {
+            vec4 w=weight4(channel+s*2560u,lane+64u);
+            [[unroll]] for(uint t=0;t<width;t++)
+                sums[s][t]=fma(w,F4(p.lo).v[t*80u+lane+64u],sums[s][t]);
+        }
+    }
+    [[unroll]] for(uint t=0;t<width;t++) {
+        vec4 gates;
+        [[unroll]] for(uint s=0;s<4;s++) {
+            vec4 v=sums[s][t];
+            gates[s]=subgroupAdd((v.x+v.y)+(v.z+v.w));
+        }
+        if(subgroupElect()) {
+            float mixSum=0.0;
+            [[unroll]] for(uint s=0;s<4;s++)
+                mixSum+=F32(p.norm).v[t*10240u+channel+s*2560u]*sigmoid(gates[s]);
+            F32(p.outputData).v[t*2560u+channel]=0.25*mixSum;
+        }
+    }
+}

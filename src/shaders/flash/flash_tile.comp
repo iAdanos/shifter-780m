@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// 64 rows x 64 tokens, 128 threads. Each lane keeps eight output rows
+// for four tokens, with separate even/odd FP32 sums as in flash_dense.
+// LDS holds one 32-column strip (16 KiB). XOR the vec4 index with the
+// source column group to spread the transposed writes over the banks.
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint format=8;
+layout(push_constant,scalar) uniform Params {
+    uint64_t w,x,y;
+    uint k,n,batch;
+} p;
+shared vec4 W[32][16];
+shared vec4 X[32][16];
+
+uint load4(uint64_t a) {
+    return uint(U16(a).v[0]) | (uint(U16(a).v[1]) << 16);
+}
+
+// K is a multiple of the quant block size (32 for Q8_0 and 256 for Q6_K).
+vec4 weight4(uint row,uint col) {
+    if (format==30u) {
+        uvec2 v=V2(p.w).v[row*(p.k/4u)+col/4u];
+        return uintBitsToFloat(uvec4(v.x<<16,v.x&0xffff0000u,v.y<<16,v.y&0xffff0000u));
+    }
+    if (format==0u)
+        return F4(p.w).v[row*(p.k/4u)+col/4u];
+    if (format==8u) {
+        uint64_t b=p.w+(uint64_t(row)*(p.k/32u)+col/32u)*34u;
+        uint bits=load4(b+2u+col%32u);
+        ivec4 values=ivec4(uvec4(bits)<<uvec4(24,16,8,0))>>24;
+        return vec4(values)*float(F16(b).v[0]);
+    }
+    uint64_t b=p.w+(uint64_t(row)*(p.k/256u)+col/256u)*210u;
+    uint part=(col/128u)%2u, group=(col/32u)%4u;
+    uint lo=load4(b+64u*part+32u*(group%2u)+col%32u);
+    uint hi=load4(b+128u+32u*part+col%32u);
+    uint bits=((lo>>(4u*(group/2u)))&0x0f0f0f0fu) |
+              (((hi>>(2u*group))&0x03030303u)<<4u);
+    float scale=float(F16(b+208u).v[0])*float(I8(b).v[192u+(col%256u)/16u]);
+    return (vec4((uvec4(bits)>>uvec4(0,8,16,24))&63u)-32.0)*scale;
+}
+
+// Each thread loads a 4x4 square from both matrices. The columns are
+// contiguous in GGUF and the rows/tokens are contiguous in shared memory.
+void fetch(uint row,uint token,uint col,out mat4 w,out mat4 x) {
+    [[unroll]] for(uint i=0;i<4;i++) {
+        w[i]=weight4(min(row+i,p.n-1u),col);
+        x[i]=F4(p.x).v[min(token+i,p.batch-1u)*(p.k/4u)+col/4u];
+    }
+}
+
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    uint row0=gl_WorkGroupID.x*64u,tok0=gl_WorkGroupID.y*64u;
+    uint r=tid%8u,t=tid/8u;
+    uint row=row0+4u*t,token=tok0+4u*t;
+    uint idx=r^t;
+    vec4 loEven[4],loOdd[4],hiEven[4],hiOdd[4];
+    [[unroll]] for(uint i=0;i<4;i++) {
+        loEven[i]=loOdd[i]=hiEven[i]=hiOdd[i]=vec4(0.0);
+    }
+    mat4 w,x;
+    fetch(row,token,4u*r,w,x);
+    for(uint col=0;col<p.k;col+=32u) {
+        if(col!=0u) barrier();
+        [[unroll]] for(uint i=0;i<4;i++) {
+            W[4u*r+i][idx]=vec4(w[0][i],w[1][i],w[2][i],w[3][i]);
+            X[4u*r+i][idx]=vec4(x[0][i],x[1][i],x[2][i],x[3][i]);
+        }
+        barrier();
+        // Keep the following global loads in flight while consuming LDS.
+        if(col+32u<p.k) fetch(row,token,col+32u+4u*r,w,x);
+        for(uint g=0;g<8;g++) {
+            uint a=g^t,b=g^r;
+            [[unroll]] for(uint v=0;v<4;v++) {
+                vec4 act=X[g*4u+v][a];
+                vec4 lo=W[g*4u+v][b];
+                vec4 hi=W[g*4u+v][b+8u];
+                [[unroll]] for(uint i=0;i<4;i++) {
+                    if((v&1u)==0u) {
+                        loEven[i]=fma(lo,vec4(act[i]),loEven[i]);
+                        hiEven[i]=fma(hi,vec4(act[i]),hiEven[i]);
+                    } else {
+                        loOdd[i]=fma(lo,vec4(act[i]),loOdd[i]);
+                        hiOdd[i]=fma(hi,vec4(act[i]),hiOdd[i]);
+                    }
+                }
+            }
+        }
+    }
+    // Called with n divisible by four; a partial last tile needs no padding.
+    [[unroll]] for(uint i=0;i<4;i++) {
+        uint outRow=row0+4u*r;
+        if(token+i<p.batch) {
+            uint outIdx=((token+i)*p.n+outRow)/4u;
+            if(outRow<p.n) F4(p.y).v[outIdx]=loEven[i]+loOdd[i];
+            if(outRow+32u<p.n) F4(p.y).v[outIdx+8u]=hiEven[i]+hiOdd[i];
+        }
+    }
+}

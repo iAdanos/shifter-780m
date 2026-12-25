@@ -1,0 +1,277 @@
+#version 460
+#include "common.glsl"
+// Single-token qwen4exp 125B kernels. Geometry checked by FlashGraph.
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint op=0;
+struct Params { uint64_t a,b,c,d,e,f,g,h,i,j,k,l; };
+layout(push_constant,scalar) uniform PC { Params args; } pc;
+layout(constant_id=1) const uint batched=0;
+#define A F32(p.a).v
+#define B F32(p.b).v
+#define C F32(p.c).v
+#define D F32(p.d).v
+#define E F32(p.e).v
+#define F F32(p.f).v
+#define G F32(p.g).v
+#define H F32(p.h).v
+shared float sums[4];
+float reduce(float x) {
+    float s=subgroupAdd(x);
+    if(subgroupElect()) sums[gl_SubgroupID]=s;
+    barrier();
+    return sums[0]+sums[1]+sums[2]+sums[3];
+}
+struct Job {uint64_t w,x,y;};
+layout(buffer_reference,scalar,buffer_reference_align=8) buffer Jobs {Job job[];};
+shared float scores[512];
+shared float prob[2052];
+shared uint choice[10];
+shared float best[4];
+shared uint bestId[4];
+void main(){
+    uint t=gl_LocalInvocationIndex, n=gl_GlobalInvocationID.x, r=gl_WorkGroupID.x;
+    if (batched!=0 && (op==14 || op==16)) {
+        r+=gl_WorkGroupID.y*gl_NumWorkGroups.x;
+        n=r*128+t;
+    }
+    Params p=pc.args;
+    // In a prompt dispatch Y is the token. Offsets in this block are bytes.
+    uint u=gl_WorkGroupID.y;
+    if(batched!=0){
+        if(op==0){p.a+=u*40960; p.c+=u*40960;}
+        if(op==1){p.a+=u*1280; p.b+=u*16;}
+        if(op==2){p.a+=u*40960; p.b+=u*40960; p.c+=u*10240;}
+        if(op==3){p.a+=u*40960; p.b+=u*16; p.c+=u*10240;}
+        if(op==8){p.a+=u*2048; p.b+=u*40; p.c+=u*40;}
+        if(op==9){p.a+=u*4; p.b+=u*10240; p.c+=u*40; p.d+=u*102400; p.e+=u*40960; p.f+=u*16;}
+        if(op==10){
+            p.a+=u*260; p.b+=u*49152; p.c+=u*2048; p.g+=u*2048; p.h+=u*24576; p.j+=u*512;
+        }
+        if(op==11){p.a+=u*260; p.c+=u*24576; p.d+=u*196992;}
+        if(op==12){p.a+=u*260; p.b+=u*196992; p.d+=u*49152; p.e+=u*24576;}
+    }
+    if(op==0){ // HC per-stream rms norm
+        float ss=0;
+        for(uint i=r*2560+t;i<(r+1)*2560;i+=128) ss+=A[i]*A[i];
+        float inv=inversesqrt(reduce(ss)/2560.0+1e-6);
+        for(uint i=r*2560+t;i<(r+1)*2560;i+=128) C[i]=A[i]*B[i]*inv;
+    } else if(op==1){
+        if(n<320) A[n]=silu(A[n]*0.25);
+        if(n<4) B[n]=2*sigmoid(B[n]*0.25);
+    } else if(op==2){
+        float v=0;
+        for(uint i=n;i<10240;i+=2560) v+=A[i]*sigmoid(B[i]);
+        C[n]=0.25*v;
+    } else if(op==3){
+        A[n]+=B[n/2560]*C[n%2560];
+    } else if(op==4){ // depthwise convolution and history shift
+        float v=A[n]*B[4*n]+A[n+10240]*B[4*n+1]+A[n+20480]*B[4*n+2]+C[n]*B[4*n+3];
+        A[n]=A[n+10240]; A[n+10240]=A[n+20480]; A[n+20480]=C[n]; C[n]=silu(v);
+    } else if(op==5){
+        float v=A[n]; A[n]=v*inversesqrt(reduce(v*v)+1e-6);
+    } else if(op==6){ // One wave handles a complete contiguous column of transposed state.
+        uint row=r*4+gl_SubgroupID, head=row/128, lane=gl_SubgroupInvocationID;
+        uint q=(head%16)*32+lane, idx=row*32+lane;
+        float z=C[head]+D[head];
+        float decay=exp(E[head]*(max(z,0.0)+log(1.0+exp(-abs(z)))));
+        vec4 old=F4(p.a).v[idx]*decay, key=F4(p.b).v[q+512];
+        float delta=(B[4096+row]-subgroupAdd(dot(key,old)))*sigmoid(F[head]);
+        vec4 updated=old+key*delta;
+        F4(p.a).v[idx]=updated;
+        float y=subgroupAdd(dot(F4(p.b).v[q],updated));
+        if(subgroupElect()) G[row]=y*inversesqrt(128.0);
+    } else if(op==7){
+        float v=A[n]; A[n]=v*B[t]*inversesqrt(reduce(v*v)/128.0+1e-6)*sigmoid(C[n]);
+    } else if(op==8){ // stable top-10. Each thread owns four router scores.
+        for(uint i=t;i<512;i+=128) scores[i]=A[i];
+        barrier();
+        for(uint k=0;k<10;++k){
+            float v=-1.0/0.0; uint id=512;
+            for(uint i=t;i<512;i+=128) if(scores[i]>v){v=scores[i];id=i;}
+            float mx=subgroupMax(v);
+            uint winner=subgroupMin(v==mx?id:512);
+            if(subgroupElect()){best[gl_SubgroupID]=mx;bestId[gl_SubgroupID]=winner;}
+            barrier();
+            if(t==0){
+                uint b=0;
+                for(uint i=1;i<4;i++) if(best[i]>best[b]||(best[i]==best[b]&&bestId[i]<bestId[b])) b=i;
+                uint ix=min(bestId[b],511u);
+                choice[k]=ix; scores[ix]=-1.0/0.0;
+            }
+            barrier();
+        }
+        if(t<10){
+            float total=0;
+            for(uint i=0;i<10;i++) total+=exp(A[choice[i]]-A[choice[0]]);
+            B[t]=exp(A[choice[t]]-A[choice[0]])/total;
+            uint64_t id=choice[t];
+            if(batched!=0){ U32(p.c).v[t]=uint(id); return; }
+            Jobs(p.c).job[t]=Job(p.d+id*p.g,p.j,p.k+t*2560u);
+            Jobs(p.c).job[t+10]=Job(p.e+id*p.h,p.j,p.k+(10+t)*2560u);
+            Jobs(p.c).job[t+20]=Job(p.f+id*p.i,p.k+t*2560u,p.l+t*10240u);
+        }
+    } else if(op==9){
+        float v=sigmoid(A[0])*B[n];
+        for(uint i=0;i<10;i++) v+=C[i]*D[i*2560+n];
+        for(uint i=0;i<4;i++) E[i*2560+n]+=F[i]*v;
+    } else if(op==10){
+        // Normalize and rotate Q/K. Retain the unrotated indexer keys for
+        // constructing pooled QSA state when the context exceeds the budget.
+        uint pos=uint(A[0]);
+        bool key=r>=24;
+        uint off=key?(r-24)*256:r*512;
+        uint j=2*t;
+        uint64_t src=key?p.c:p.b;
+        vec2 v=vec2(F32(src).v[off+j], F32(src).v[off+j+1]);
+        float inv=inversesqrt(reduce(dot(v,v))/256.0+1e-6);
+        uint64_t norm=key?p.e:p.d;
+        v*=vec2(F32(norm).v[j],F32(norm).v[j+1])*inv;
+        if(t<32){
+            uint other=j^32;
+            vec2 peer=vec2(F32(src).v[off+other],F32(src).v[off+other+1]);
+            peer*=vec2(F32(norm).v[other],F32(norm).v[other+1])*inv;
+            uint k=j%32;
+            v=v*vec2(A[1+k],A[2+k])+(j<32?-peer:peer)*vec2(A[33+k],A[34+k]);
+        }
+        if(key){
+            uint ix=pos*1024+off+j;
+            U32(p.f).v[ix/2]=packHalf2x16(v);
+            U32(p.f).v[ix/2+256]=packHalf2x16(vec2(G[off+j],G[off+j+1]));
+        } else {
+            F32(p.h).v[r*256+j]=v.x;
+            F32(p.h).v[r*256+j+1]=v.y;
+        }
+        if(r==0) F32(p.i).v[(pos%8192u)*128+t]=F32(p.j).v[t];
+    } else if(op==11){
+        // One wave per (head,position). Dispatch bounds rounded to four.
+        uint row=r*4+gl_SubgroupID, head=row%24, pos=row/24;
+        uint length=uint(A[0])+1;
+        if(pos>=min(length,2048u+length%4u)) return;
+        uint cell=pos;
+        if(length>2048u)
+            cell=pos<2048u ? 4u*U32(p.e).v[u*512+pos/4]+pos%4 : length-length%4+pos-2048;
+
+        uint lane=gl_SubgroupInvocationID;
+        float acc=0;
+        for(uint i=lane;i<128;i+=32){
+            vec2 v=unpackHalf2x16(U32(p.b).v[cell*512+(head/12)*128+i]);
+            acc+=dot(v,vec2(C[head*256+2*i],C[head*256+2*i+1]));
+        }
+        float score=subgroupAdd(acc);
+        if(subgroupElect()) D[head*2052+pos]=score/16.0;
+    } else if(op==12){
+        uint length=uint(A[0])+1;
+        uint len=min(length,2048u+length%4u);
+        float mx=-1.0/0.0;
+        for(uint i=t;i<len;i+=128) mx=max(mx,B[r*2052+i]);
+        mx=subgroupMax(mx);
+        if(subgroupElect()) sums[gl_SubgroupID]=mx;
+        barrier();
+        mx=max(max(sums[0],sums[1]),max(sums[2],sums[3]));
+        float den=0;
+        for(uint i=t;i<len;i+=128){
+            float v=exp(B[r*2052+i]-mx);
+            prob[i]=v;
+            den+=v;
+        }
+        barrier();
+        den=reduce(den);
+        vec2 val=vec2(0);
+        for(uint i=0;i<len;i++){
+            uint cell=i;
+            if(length>2048u)
+                cell=i<2048u ? 4u*U32(p.f).v[u*512+i/4]+i%4 : length-length%4+i-2048;
+            val+=prob[i]*unpackHalf2x16(U32(p.c).v[cell*512+256+(r/12)*128+t]);
+        }
+        uint g=r*512+256+2*t;
+        E[r*256+2*t]=val.x/den*sigmoid(D[g]);
+        E[r*256+2*t+1]=val.y/den*sigmoid(D[g+1]);
+    } else if(op==13){
+        // Keep the convolution history in registers across the entire tile.
+        float x=A[n], y=A[n+10240], z=A[n+20480];
+        vec4 w=F4(p.b).v[n];
+        for(uint i=0;i<uint(p.d);i++){
+            uint off=i*(batched!=0?10240u:32768u)+n;
+            float v=C[off];
+            C[off]=silu(dot(w,vec4(x,y,z,v)));
+            x=y; y=z; z=v;
+            if (batched!=0 && p.e!=0 && i+1<uint(p.d)) {
+                uint off=i*30720+n;
+                E[off]=x; E[off+10240]=y; E[off+20480]=z;
+            }
+        }
+        A[n]=x; A[n+10240]=y; A[n+20480]=z;
+    } else if(op==14){
+        uint idx=(r/32)*(batched!=0?10240u:32768u)+n%4096;
+        float v=A[idx]; A[idx]=v*inversesqrt(reduce(v*v)+1e-6);
+    } else if(op==15){
+        uint row=r*4+gl_SubgroupID, head=row/128, lane=gl_SubgroupInvocationID;
+        uint idx=row*32+lane;
+        vec4 state=F4(p.a).v[idx];
+#ifdef FLASH_FUSE_COMMIT
+        if (batched!=0 && p.j!=0) {
+            // Previous accepted updates and the new speculative log must
+            // never alias: K is shared between many independent groups.
+            uint keep=U32(p.j).v[0], bank=U32(p.j).v[1];
+            const uint bytes=8u*8240u*4u;
+            uint64_t previous=p.i+(1u-bank)*bytes;
+            p.i+=bank*bytes;
+            for(uint i=0;i<keep;i++) {
+                uint base=i*8240u;
+                vec4 key=F4(previous).v[base/4u+(head%16u)*32u+lane];
+                state*=F32(previous).v[base+8192u+head];
+                state+=key*F32(previous).v[base+2048u+row];
+            }
+            // Publish only the previously committed prefix. The following
+            // speculative steps remain local until their own commit.
+            if(keep!=0u) F4(p.a).v[idx]=state;
+        }
+#endif
+        for(uint i=0;i<uint(p.e);i++){
+            uint off=i*(batched!=0?10240u:32768u), q=off/4+(head%16)*32+lane;
+            float z=(batched!=0?F[48*i+head]:B[off+10240+head])+C[head];
+            float decay=exp(D[head]*(max(z,0.0)+log(1.0+exp(-abs(z)))));
+            state*=decay;
+            vec4 key=F4(p.b).v[q+512];
+            float delta=(B[off+4096+row]-subgroupAdd(dot(key,state)))*sigmoid(batched!=0?G[48*i+head]:B[off+10288+head]);
+            state+=key*delta;
+            if (batched!=0 && p.i!=0) {
+                // Log K once per key head, plus one delta per value row
+                // and one decay per value head. The verifier is read-only.
+                uint base=i*8240u;
+                if(row%128u==0 && head<16u)
+                    F4(p.i).v[base/4u+head*32u+lane]=key;
+                if(subgroupElect()) {
+                    F32(p.i).v[base+2048u+row]=delta;
+                    if(row%128u==0) F32(p.i).v[base+8192u+head]=decay;
+                }
+            }
+            float y=subgroupAdd(dot(F4(p.b).v[q],state));
+            if(subgroupElect()){
+                if(batched!=0) H[6144*i+row]=y*inversesqrt(128.0);
+                else B[off+16480+row]=y*inversesqrt(128.0);
+            }
+        }
+        if(batched==0 || p.i==0) F4(p.a).v[idx]=state;
+    } else if(op==17){
+        // Replay only accepted tokens, in the same FP32 operation order.
+        uint row=r*4+gl_SubgroupID, head=row/128, lane=gl_SubgroupInvocationID;
+        uint idx=row*32+lane;
+        vec4 state=F4(p.a).v[idx];
+        for(uint i=0;i<uint(p.c);i++) {
+            uint base=i*8240u;
+            vec4 key=F4(p.b).v[base/4u+(head%16u)*32u+lane];
+            state*=B[base+8192u+head];
+            state+=key*B[base+2048u+row];
+        }
+        F4(p.a).v[idx]=state;
+    } else if(op==16){
+        if(batched!=0){
+            float v=A[n]; A[n]=v*B[t]*inversesqrt(reduce(v*v)/128.0+1e-6)*sigmoid(C[n]);
+            return;
+        }
+        uint idx=(r/48)*32768+n%6144;
+        float v=A[idx+16480];
+        A[idx+16480]=v*B[t]*inversesqrt(reduce(v*v)/128.0+1e-6)*sigmoid(A[idx+10336]);
+    }
+}

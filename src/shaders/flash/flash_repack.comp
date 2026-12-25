@@ -1,0 +1,89 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Exact Q8_0 and Q6_K GEMV on wave32, packed by flash_repack.hpp.
+// Same Args as gguf_q8_0. Dispatch (ceil(rows/4), batch/width, 1).
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint format=8;
+layout(constant_id=1) const uint width=1;
+#include "flash_next_jobs.glsl"
+
+vec4 unpack8(uint word, float scale) {
+    return vec4(ivec4(uvec4(word)<<uvec4(24,16,8,0))>>24)*scale;
+}
+
+vec4 unpack6(uint word, float scale) {
+    return vec4(ivec4(uvec4(word)<<uvec4(26,20,14,8))>>26)*scale;
+}
+
+// A lane processes columns 4*l..4*l+3, then the same four columns
+// 128 positions later. The pair occupies six bytes in two aligned planes.
+struct Pair { vec4 a,b; };
+Pair fetch6(uint block, uint blocks, uint lane) {
+    uint lo=U32(p.weights).v[block*32u+lane];
+    uint hi=uint(U16(p.weights+128u*blocks).v[block*32u+lane]);
+    uint sc=uint(U16(p.weights+192u*blocks).v[block*8u+lane/4u]);
+    float d=float(F16(p.weights+208u*blocks).v[block]);
+    float s0=d*float(int(sc<<24u)>>24);
+    float s1=d*float(int(sc<<16u)>>24);
+    return Pair(unpack6(lo,s0),unpack6((lo>>24u)|(hi<<8u),s1));
+}
+
+void main() {
+    uint row=gl_WorkGroupID.x*4u+gl_SubgroupID;
+    if(row>=p.rows) return;
+    uint lane=gl_SubgroupInvocationID;
+    vec4 acc[width];
+    [[unroll]] for(uint t=0;t<width;t++) acc[t]=vec4(0);
+    if(format==8u) {
+        uint chunks=p.columns/512u;
+        uint64_t scales=p.weights+uint64_t(p.columns)*p.rows;
+        for(uint i=0;i<chunks;i++) {
+            uint b=row*chunks+i;
+            uvec4 codes=V4(p.weights).v[b*32u+lane];
+            uvec2 packedScales=V2(scales).v[b*4u+lane/8u];
+            vec4 d=vec4(unpackHalf2x16(packedScales.x),unpackHalf2x16(packedScales.y));
+            [[unroll]] for(uint j=0;j<4;j++) {
+                vec4 value=unpack8(codes[j],d[j]);
+                [[unroll]] for(uint t=0;t<width;t++)
+                    acc[t]=fma(value,X4_AT(t).v[i*128u+j*32u+lane],acc[t]);
+            }
+        }
+        // A non-512-aligned K has separate row-major tail planes.
+        uint tail=(p.columns%512u)/4u, n=chunks*p.rows;
+        for(uint j=lane;j<tail;j+=32u) {
+            uint index=row*tail+j;
+            uint bits=U32(p.weights+512u*n).v[index];
+            float d=float(F16(scales+32u*n).v[index/8u]);
+            vec4 value=unpack8(bits,d);
+            [[unroll]] for(uint t=0;t<width;t++)
+                acc[t]=fma(value,X4_AT(t).v[chunks*128u+j],acc[t]);
+        }
+    } else {
+        uint count=p.columns/256u, blocks=count*p.rows, first=row*count;
+        uint i=0;
+        for(;i+1u<count;i+=2u) {
+            Pair a=fetch6(first+i,blocks,lane);
+            Pair b=fetch6(first+i+1u,blocks,lane);
+            uint j=i*64u+lane;
+            [[unroll]] for(uint t=0;t<width;t++) {
+                vec4 x0=X4_AT(t).v[j], x1=X4_AT(t).v[j+32u];
+                vec4 x2=X4_AT(t).v[j+64u], x3=X4_AT(t).v[j+96u];
+                acc[t]=fma(a.b,x1,fma(a.a,x0,acc[t]));
+                acc[t]=fma(b.b,x3,fma(b.a,x2,acc[t]));
+            }
+        }
+        if(i<count) {
+            Pair a=fetch6(first+i,blocks,lane);
+            uint j=i*64u+lane;
+            [[unroll]] for(uint t=0;t<width;t++)
+                acc[t]=fma(a.b,X4_AT(t).v[j+32u],fma(a.a,X4_AT(t).v[j],acc[t]));
+        }
+    }
+    [[unroll]] for(uint t=0;t<width;t++) {
+        vec4 v=acc[t];
+        float total=subgroupAdd((v.x+v.y)+(v.z+v.w));
+        if(subgroupElect()) Y_AT(t).v[row]=total;
+    }
+}

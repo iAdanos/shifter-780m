@@ -1,0 +1,72 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Qwen4's 64-pool, 16-token scorer adapted to Flash Next. Keep Q in FP32
+// in the rest of the graph. Use two half products (rounded Q + residual)
+// to avoid moving the QSA cutoff by the FP16 rounding error of a query.
+layout(local_size_x=128) in;
+layout(push_constant,scalar) uniform Params {
+    uint64_t pos,raw,pooled,query,qnorm,knorm,rot,dots,keep,rows;
+} p;
+const uint S=17u;
+shared uvec4 keys[64*S];
+shared uvec4 queries[32*S];
+void main() {
+    uint first=gl_WorkGroupID.x*64u;
+    uint token=(gl_NumWorkGroups.y-gl_WorkGroupID.y-1u)*16u;
+    uint rows=min(16u,uint(p.rows)-token);
+    uint full=(uint(F32(p.pos).v[(token+rows-1u)*65u])+1u)/4u;
+    if(first>=full) return;
+    uint t=gl_LocalInvocationIndex, sg=gl_SubgroupID;
+    uint i=t/16u, j=t%16u;
+    [[unroll]] for(uint r=0;r<64;r+=8) {
+        uint cell=min(first+i+r,full-1u);
+        keys[(i+r)*S+j]=V4(p.pooled).v[cell*16u+j];
+    }
+
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> sum =
+        coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+    [[unroll]] for(uint h=0;h<4;h++) {
+        [[unroll]] for(uint r=0;r<16;r+=8) {
+            uint row=token+min(i+r,rows-1u);
+            uint off=row*128u+h*32u+j*2u;
+            vec4 a=F4(p.query).v[off],b=F4(p.query).v[off+1u];
+            uvec4 hi=uvec4(packHalf2x16(a.xy),packHalf2x16(a.zw),
+                           packHalf2x16(b.xy),packHalf2x16(b.zw));
+            a-=vec4(unpackHalf2x16(hi.x),unpackHalf2x16(hi.y));
+            b-=vec4(unpackHalf2x16(hi.z),unpackHalf2x16(hi.w));
+            queries[(r+i)*S+j]=hi;
+            queries[(r+i+16u)*S+j]=uvec4(packHalf2x16(a.xy),packHalf2x16(a.zw),
+                                         packHalf2x16(b.xy),packHalf2x16(b.zw));
+        }
+        barrier();
+        coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> mainQ =
+            coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+        coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> residual = mainQ;
+        [[unroll]] for(uint k=0;k<8;k++) {
+            coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> q, dq;
+            coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> key;
+            coopMatLoad(q,queries,2u*k,S,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(dq,queries,16u*S+2u*k,S,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(key,keys,sg*16u*S+2u*k,S,gl_CooperativeMatrixLayoutColumnMajor);
+            mainQ=coopMatMulAdd(q,key,mainQ);
+            residual=coopMatMulAdd(dq,key,residual);
+        }
+        [[unroll]] for(uint c=0;c<8;c++) sum[c]+=max(0.0,mainQ[c]+residual[c]);
+        barrier();
+    }
+    coopMatStore(sum,keys,sg*4u,16u,gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    [[unroll]] for(uint r=0;r<16;r+=8){
+        uint row=token+r+i, cell=first+4u*j;
+        if(r+i>=rows) continue;
+        uint end=(uint(F32(p.pos).v[65u*row])+1u)/4u;
+        vec4 v=uintBitsToFloat(keys[r*16u+t]);
+        uint dst=row*65536u+cell;
+        if(cell+4u<=end) F4(p.dots).v[dst/4u]=v;
+        else for(uint c=0;c<4u && cell+c<end;c++) F32(p.dots).v[dst+c]=v[c];
+    }
+}

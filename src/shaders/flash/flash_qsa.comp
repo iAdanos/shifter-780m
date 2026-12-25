@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+// Sparse attention indexer, one row per query. Keys cover complete blocks
+// of four positions. A final incomplete block is always visible.
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint op=0;
+layout(push_constant,scalar) uniform Params {
+    uint64_t pos,raw,pooled,query,qnorm,knorm,rot,dots,keep;
+} p;
+shared float sums[4],rotated[128];
+void main(){
+    uint t=gl_LocalInvocationIndex, r=gl_WorkGroupID.x, token=gl_WorkGroupID.y;
+    uint pos=uint(F32(p.pos).v[65*token]), full=(pos+1)/4;
+    if(op==0){
+        bool pool=r==4;
+        if(pool && pos%4!=3) return;
+        uint base=token*512+r*128;
+        float v=0;
+        if(pool){
+            for(uint j=pos-3;j<=pos;j++)
+                v+=float(float16_t(F32(p.raw).v[128*(j%8192u)+t]));
+            v*=0.25;
+        } else v=F32(p.query).v[base+t];
+        float s=subgroupAdd(v*v);
+        if(subgroupElect()) sums[gl_SubgroupID]=s;
+        barrier();
+        float inv=inversesqrt((sums[0]+sums[1]+sums[2]+sums[3])/128.0+1e-6);
+        v*=inv*F32(pool?p.knorm:p.qnorm).v[t];
+        // Rotate a pooled key at its first position. Its block can span
+        // a prompt tile, so use the global rotation table.
+        rotated[t]=v;
+        barrier();
+        if(t<64){
+            uint j=(pool?pos-3:pos)*64+t%32;
+            v=v*F32(p.rot).v[j]+(t<32?-rotated[t+32]:rotated[t-32])*F32(p.rot).v[j+32];
+        }
+        if(pool) F16(p.pooled).v[(full-1)*128+t]=float16_t(v);
+        else F32(p.query).v[base+t]=v;
+    } else if(op==1){
+        uint cell=r*4+gl_SubgroupID;
+        if(cell>=full) return;
+        uint lane=gl_SubgroupInvocationID;
+        uint j=cell*64+lane*2;
+        vec4 k=vec4(unpackHalf2x16(U32(p.pooled).v[j]),unpackHalf2x16(U32(p.pooled).v[j+1]));
+        float score=0;
+        for(uint i=0;i<4;i++){
+            vec4 q=F4(p.query).v[token*128+i*32+lane];
+            score+=max(0.0,subgroupAdd(dot(k,q)));
+        }
+        if(subgroupElect()) F32(p.dots).v[token*65536+cell]=score;
+    }
+}

@@ -1,0 +1,84 @@
+#version 460
+#include "common.glsl"
+// GGUF IQ grids are populated from the installed ggml codec at initialization.
+layout(constant_id = 0) const uint format = 16;
+layout(constant_id = 1) const uint width = 1;
+layout(local_size_x = 128) in;
+#define IQ_GRID
+#include "flash_next_jobs.glsl"
+
+uint packed32(uint64_t a) {
+    return uint(U16(a).v[0]) | (uint(U16(a).v[1]) << 16);
+}
+float weight(uint64_t row, uint col) {
+    if (format == 6u) {
+        uint64_t b = row + col/32u*22u;
+        uint j = col%32u;
+        uint low = (U8(b).v[6u+j%16u] >> (4u*(j/16u))) & 15u;
+        uint high = (U8(b).v[2u+j/8u] >> (j%8u)) & 1u;
+        return float(F16(b).v[0])*float(int(low+16u*high)-16);
+    }
+    return 0.0;
+}
+// A lane decodes an entire eight-value code, sharing metadata and grid loads.
+void dot8(uint64_t row, uint col, inout float sums[width]) {
+    uint blockSize = format == 16u ? 66u : format == 22u ? 82u : 98u;
+    uint64_t b = row + (col/256u)*blockSize;
+    uint group = (col%256u)/32u, sub = (col%32u)/8u;
+    uint index, signs;
+    float scale;
+    if (format == 22u) { // IQ2_S
+        uint high = (U8(b).v[66u+group] >> (2u*sub)) & 3u;
+        index = U8(b).v[2u+4u*group+sub] + high*256u;
+        signs = U8(b).v[34u+4u*group+sub];
+        uint sc = (U8(b).v[74u+group] >> (4u*(sub/2u))) & 15u;
+        scale = (0.5+float(sc))*0.25;
+    } else {
+        uint bits = packed32(b + (format == 16u ? 6u+8u*group : 66u+4u*group));
+        uint seven = (bits >> (7u*sub)) & 127u;
+        signs = seven | (uint(bitCount(seven)%2) << 7);
+        if (format == 16u) { // IQ2_XXS
+            index = U8(b).v[2u+8u*group+sub];
+            scale = (0.5+float(bits >> 28))*0.25;
+        } else { // IQ3_XXS
+            index = U8(b).v[2u+8u*group+2u*sub];
+            scale = (0.5+float(bits >> 28))*0.5;
+        }
+    }
+    uvec2 packedMag = V2(p.grid).v[index];
+    if (format == 18u)
+        packedMag.y = V2(p.grid).v[uint(U8(b).v[3u+8u*group+2u*sub])].x;
+    vec4 values[2];
+    for (uint i=0; i<2; ++i) {
+        vec4 mag = vec4((uvec4(packedMag[i]) >> uvec4(0,8,16,24)) & 255u);
+        bvec4 neg = notEqual(uvec4(signs >> (4u*i)) & uvec4(1,2,4,8),uvec4(0));
+        values[i] = mix(mag,-mag,neg);
+    }
+    for (uint t=0;t<width;t++){
+        float acc = dot(values[0],X4_AT(t).v[col/4u])+dot(values[1],X4_AT(t).v[col/4u+1]);
+        sums[t] += acc * (float(F16(b).v[0])*scale);
+    }
+}
+void main() {
+    uint row = gl_WorkGroupID.x*gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.rows) return;
+    uint stride = format == 6u ? p.columns/32u*22u :
+                  p.columns/256u*(format == 16u ? 66u : format == 22u ? 82u : 98u);
+    uint64_t base = WEIGHTS+uint64_t(row)*stride;
+    float sums[width];
+    for (uint t=0;t<width;t++) sums[t]=0.0;
+    if (format != 6u) {
+        uint col=8u*gl_SubgroupInvocationID;
+        for (;col+256u<p.columns;col+=512u) {
+            dot8(base,col,sums);
+            dot8(base,col+256u,sums);
+        }
+        if (col<p.columns)
+            dot8(base,col,sums);
+    } else for (uint col=gl_SubgroupInvocationID; col<p.columns; col+=gl_SubgroupSize)
+        sums[0] = fma(weight(base,col),F32(INPUT_DATA).v[TOKEN*p.columns+col],sums[0]);
+    for(uint t=0;t<width;t++){
+        float total = subgroupAdd(sums[t]);
+        if (subgroupElect()) Y_AT(t).v[row] = total;
+    }
+}

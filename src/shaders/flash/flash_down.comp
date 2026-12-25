@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Flash Next routed down projection, K=640. The existing dispatch covers
+// four rows per workgroup. Each wave keeps its weights in registers while
+// streaming 1/2/3/4/8 tokens, sharing each activation across DOWN_ROWS rows.
+const uint DOWN_ROWS=4;
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint format = 20;
+layout(constant_id = 1) const uint width = 1;
+#include "flash_next_jobs.glsl"
+
+#include "flash_down.glsl"
+
+void main() {
+#ifdef FLASH_SINGLE_JOB
+    // All 32 lanes own one output row quartet. No LDS table or barrier.
+    iq4source = float(iq4[gl_SubgroupInvocationID%16u]);
+#else
+    if (format == 20u) {
+        if (gl_LocalInvocationIndex < 16u)
+            table[gl_LocalInvocationIndex] = float(iq4[gl_LocalInvocationIndex]);
+        barrier();
+    }
+#endif
+    uint first = gl_WorkGroupID.x*4u + gl_SubgroupID*DOWN_ROWS;
+    if (first >= p.rows) return;
+    uint lane = gl_SubgroupInvocationID;
+    vec4 weights[DOWN_ROWS][5];
+    [[unroll]] for (uint r=0; r<DOWN_ROWS; r++) {
+        uint64_t base = WEIGHTS + uint64_t(min(first+r,p.rows-1u))*stride;
+        [[unroll]] for (uint j=0; j<5; j++) weights[r][j] = unpack4(base,lane,j);
+    }
+    [[unroll]] for (uint t=0; t<width; t++) {
+        vec4 x[5];
+        [[unroll]] for (uint j=0; j<5; j++) x[j] = X4_AT(t).v[lane+j*32u];
+        [[unroll]] for (uint r=0; r<DOWN_ROWS; r++) {
+            vec4 acc = vec4(0);
+            [[unroll]] for (uint j=0; j<5; j++) acc = fma(weights[r][j],x[j],acc);
+            float sum = subgroupAdd((acc.x+acc.y)+(acc.z+acc.w));
+            if (subgroupElect() && first+r<p.rows) Y_AT(t).v[first+r] = sum;
+        }
+    }
+}

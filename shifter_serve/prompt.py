@@ -136,6 +136,7 @@ _GGUF_PRE_TOKENIZERS = {
     ),
 }
 _GGUF_PRE_TOKENIZERS["qwen4"] = _GGUF_PRE_TOKENIZERS["qwen2"]
+_GGUF_PRE_TOKENIZERS["qwen35"] = _GGUF_PRE_TOKENIZERS["qwen2"]
 
 
 def _load_tokenizer(g, model_path):

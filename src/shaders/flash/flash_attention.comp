@@ -1,0 +1,188 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// GQA for Flash Next (2 KV heads x 12 query heads, D=256). Same arguments
+// as decode ops 15 and 16. Default layout uses Y for the token.
+//   op 0: (2 * ceil(visible_max / 16), batch)  QK / sqrt(D)
+//   op 1: (6/chunks, batch)                          softmax(scores) V * gate
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint op=0;
+// Small batches split each KV head across three workgroups.
+layout(constant_id=1) const uint chunks=3;
+// Interleaved dispatch maps X to a query inside a short strip, Y to
+// the key tile / head, and Z to the strip. No partial strip is dispatched.
+layout(constant_id=2) const uint strip=0;
+layout(push_constant,scalar) uniform Params {
+    uint64_t position,b,c,d,e,f,g,h,i,j,k,l;
+} p;
+
+// The indexer retains 512 complete blocks. The last 0..3 positions after
+// those blocks are dense and never index keep[512].
+uint firstCell(uint64_t keep, uint token, uint pos, uint length) {
+    if (length<=2048u) return pos;
+    if (pos>=2048u) return length-(length%4u);
+    return U32(keep).v[token*512u+pos/4u]*4u;
+}
+
+void scores(uint token, uint length, uint len) {
+    uint grid=strip!=0u?gl_WorkGroupID.y:gl_WorkGroupID.x;
+    uint kv=grid%2u;
+#ifdef FN_Q_DUAL
+    // A wave reuses each query for two four-key blocks. Keep both
+    // packed until the query arrives. The last half tile may be empty.
+    uint pos=(grid/2u)*32u+gl_SubgroupID*4u;
+    if(pos>=len) return;
+    uint lane=gl_SubgroupInvocationID;
+    uvec2 lo2[8], hi2[8];
+    [[unroll]] for(uint k=0;k<2;k++) {
+        uint at=pos+16u*k;
+        // An absent second block must never index past the sparse mask.
+        uint cell=firstCell(p.e,token,at<len ? at : pos,length);
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint off=min(cell+j,length-1u)*256u+kv*64u+lane;
+            lo2[k*4u+j]=V2(p.b).v[off];
+            hi2[k*4u+j]=V2(p.b).v[off+32u];
+        }
+    }
+#else
+    uint pos=(grid/2u)*16u+gl_SubgroupID*4u;
+    if (pos>=len) return;
+    uint cell=firstCell(p.e, token, pos, length);
+    uint lane=gl_SubgroupInvocationID;
+    // One wave handles a complete four-token block. Keep its K in registers
+    // for all twelve queries. Clamp the final partial block to a valid row.
+    vec4 lo[4], hi[4];
+    [[unroll]] for (uint j=0; j<4; ++j) {
+        uint off=min(cell+j,length-1u)*256u+kv*64u+lane;
+        uvec2 a=V2(p.b).v[off], b=V2(p.b).v[off+32u];
+        lo[j]=vec4(unpackHalf2x16(a.x),unpackHalf2x16(a.y));
+        hi[j]=vec4(unpackHalf2x16(b.x),unpackHalf2x16(b.y));
+    }
+#endif
+    // Issue four independent query loads before reducing any one head.
+    for (uint head=0; head<12; head+=4) {
+        vec4 a[4], b[4];
+        [[unroll]] for (uint h=0; h<4; ++h) {
+            uint row=token*24u+kv*12u+head+h;
+            a[h]=F4(p.c).v[row*64u+lane];
+            b[h]=F4(p.c).v[row*64u+lane+32u];
+        }
+#ifdef FN_Q_DUAL
+        [[unroll]] for(uint k=0;k<2;k++) {
+            uint at=pos+16u*k;
+            if (at>=len) continue;
+            vec4 lo[4], hi[4];
+            [[unroll]] for(uint j=0;j<4;j++) {
+                uvec2 u=lo2[k*4u+j], v=hi2[k*4u+j];
+                lo[j]=vec4(unpackHalf2x16(u.x),unpackHalf2x16(u.y));
+                hi[j]=vec4(unpackHalf2x16(v.x),unpackHalf2x16(v.y));
+            }
+#endif
+        [[unroll]] for (uint h=0; h<4; ++h) {
+            vec4 s;
+            [[unroll]] for (uint j=0; j<4; ++j)
+                s[j]=dot(a[h],lo[j])+dot(b[h],hi[j]);
+            s=subgroupAdd(s)*(1.0/16.0);
+            if (subgroupElect()) {
+                uint row=token*24u+kv*12u+head+h;
+                // Padding to 2052 floats permits a whole vec4 tail store.
+#ifdef FN_Q_DUAL
+                F4(p.d).v[row*513u+at/4u]=s;
+#else
+                F4(p.d).v[row*513u+pos/4u]=s;
+#endif
+            }
+        }
+#ifdef FN_Q_DUAL
+        }
+#endif
+    }
+}
+
+shared vec4 partial[3][4];
+shared vec4 weights[3][128];
+shared uint cells[32];
+
+vec4 readScores(uint base, uint i) {
+    return vec4(F32(p.b).v[base+i], F32(p.b).v[base+i+2052u],
+                F32(p.b).v[base+i+4104u], F32(p.b).v[base+i+6156u]);
+}
+
+void outputHeads(uint token, uint length, uint len) {
+    uint grid=strip!=0u?gl_WorkGroupID.y:gl_WorkGroupID.x;
+    uint t=gl_LocalInvocationIndex, kv=grid/(3/chunks);
+    uint row=token*24u+grid*(chunks*4);
+    vec4 mx[3], den[3], x[3], y[3];
+    [[unroll]] for (uint h=0; h<chunks; ++h) {
+        vec4 m=vec4(-1.0/0.0);
+        for (uint i=t; i<len; i+=128u)
+            m=max(m,readScores((row+4u*h)*2052u,i));
+        m=subgroupMax(m);
+        if (subgroupElect()) partial[h][gl_SubgroupID]=m;
+        den[h]=vec4(0);
+        x[h]=vec4(0);
+        y[h]=vec4(0);
+    }
+    barrier();
+    [[unroll]] for (uint h=0; h<chunks; ++h) {
+        mx[h]=max(max(partial[h][0],partial[h][1]),max(partial[h][2],partial[h][3]));
+    }
+    // Rotate work between positions (coalesced score reads) and channels
+    // (coalesced V reads). A V pair is loaded once for all twelve heads.
+    for (uint base=0; base<len; base+=128u) {
+        if (base!=0u) barrier();
+        uint count=min(len-base,128u);
+        if (t*4u<count) cells[t]=firstCell(p.f,token,base+4u*t,length);
+        if (t<count) {
+            [[unroll]] for (uint h=0; h<chunks; ++h) {
+                vec4 v=exp(readScores((row+4u*h)*2052u,base+t)-mx[h]);
+                den[h]+=v;
+                weights[h][t]=v;
+            }
+        } else if (t<count+3u) {
+            // Pad the last block so the four V loads can issue together.
+            [[unroll]] for (uint h=0; h<chunks; ++h) weights[h][t]=vec4(0);
+        }
+        barrier();
+        for (uint b=0; b<count; b+=4u) {
+            uint cell=cells[b/4u];
+            uint pairs[4];
+            [[unroll]] for (uint j=0; j<4; ++j) {
+                uint pos=min(cell+j,length-1u);
+                pairs[j]=U32(p.c).v[pos*512u+256u+kv*128u+t];
+            }
+            [[unroll]] for (uint j=0; j<4; ++j) {
+                vec2 v=unpackHalf2x16(pairs[j]);
+                [[unroll]] for (uint h=0; h<chunks; ++h) {
+                    vec4 w=weights[h][b+j];
+                    x[h]=fma(w,vec4(v.x),x[h]);
+                    y[h]=fma(w,vec4(v.y),y[h]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint h=0; h<chunks; ++h) {
+        vec4 d=subgroupAdd(den[h]);
+        if (subgroupElect()) partial[h][gl_SubgroupID]=d;
+    }
+    barrier();
+    [[unroll]] for (uint h=0; h<chunks; ++h) {
+        vec4 d=(partial[h][0]+partial[h][1])+(partial[h][2]+partial[h][3]);
+        [[unroll]] for (uint j=0; j<4; ++j) {
+            uint head=row+h*4u+j;
+            uint g=head*512u+256u+t*2u;
+            uint outIdx=head*256u+t*2u;
+            F32(p.e).v[outIdx]   =x[h][j]/d[j]*sigmoid(F32(p.d).v[g]);
+            F32(p.e).v[outIdx+1u]=y[h][j]/d[j]*sigmoid(F32(p.d).v[g+1u]);
+        }
+    }
+}
+
+void main() {
+    uint token=strip!=0u?gl_WorkGroupID.z*gl_NumWorkGroups.x+gl_WorkGroupID.x:gl_WorkGroupID.y;
+    uint length=uint(F32(p.position).v[token*65u])+1u;
+    uint len=min(length,2048u+length%4u);
+    if (op==0) scores(token,length,len);
+    else outputHeads(token,length,len);
+}
